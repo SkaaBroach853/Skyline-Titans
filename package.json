@@ -1,0 +1,31 @@
+{
+  "name": "skyline-titans",
+  "private": true,
+  "version": "1.0.0",
+  "description": "SKYLINE TITANS - open-world multiplayer superhero brawler for the browser",
+  "engines": {
+    "node": ">=20"
+  },
+  "workspaces": [
+    "shared",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:client": "npm run dev -w client",
+    "dev:server": "npm run dev -w server",
+    "build": "npm run build -w client && npm run build -w server",
+    "start": "npm run start -w server",
+    "typecheck": "npm run typecheck -w shared && npm run typecheck -w server && npm run typecheck -w client",
+    "test": "npm run test -w shared && npm run test -w server",
+    "check:browser": "node scripts/browser-check.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3"
+  }
+}

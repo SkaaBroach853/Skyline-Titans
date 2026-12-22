@@ -1,0 +1,238 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  CREDITS,
+  HEROES,
+  HERO_IDS,
+  Match,
+  STARTER_HEROES,
+  decodePose,
+  encodePose,
+  getCity,
+  getWorld,
+  newBody,
+  stepBody,
+  type MoveInput,
+  type SimEvent,
+} from "../src/index";
+
+const world = getWorld();
+const input = (o: Partial<MoveInput> = {}): MoveInput => ({ fwd: 0, right: 0, jump: false, jumpPressed: false, sprint: false, down: false, flyToggle: false, yaw: 0, pitch: 0, ...o });
+
+test("city: 13 heroes, 3 free starters, landmarks and clear spawn points", () => {
+  assert.equal(HERO_IDS.length, 13);
+  assert.deepEqual([...STARTER_HEROES].sort(), ["aegis", "goliath", "weaver"]);
+  const city = getCity();
+  assert.ok(city.boxes.length > 200, `boxes ${city.boxes.length}`);
+  const tallest = Math.max(...city.boxes.map((b) => b.maxY));
+  assert.ok(tallest > 250, `tallest ${tallest}`);
+  assert.ok(city.spawns.length > 30);
+  for (const s of city.spawns) {
+    assert.equal(world.overlap(s.x, s.y + 0.3, s.z, 0.6, 1.6), null, `spawn inside geometry at ${s.x},${s.y},${s.z}`);
+  }
+});
+
+test("physics: walking, falling, landing and jumping", () => {
+  const h = HEROES.aegis;
+  const s = getCity().spawns[0];
+  const b = newBody(s.x, s.y + 6, s.z);
+  b.onGround = false;
+  b.mode = "air";
+  let landed = false;
+  for (let i = 0; i < 120; i++) {
+    const ev = stepBody(b, input(), h, world, 1 / 60);
+    if (ev.landed > 0) landed = true;
+  }
+  assert.ok(b.onGround, "should land");
+  assert.ok(landed, "landing event");
+  assert.ok(Math.abs(b.y - world.surfaceBelow(b.x, b.z, b.y + 1, h.radius)) < 0.3);
+  // Jump
+  const y0 = b.y;
+  stepBody(b, input({ jumpPressed: true }), h, world, 1 / 60);
+  let peak = b.y;
+  for (let i = 0; i < 60; i++) {
+    stepBody(b, input(), h, world, 1 / 60);
+    peak = Math.max(peak, b.y);
+  }
+  assert.ok(peak - y0 > 2, `jump height ${peak - y0}`);
+  // Nothing ever ends up inside geometry while walking around.
+  for (let i = 0; i < 600; i++) {
+    stepBody(b, input({ fwd: 1, sprint: true, yaw: i * 0.01 }), h, world, 1 / 60);
+    assert.equal(world.overlap(b.x, b.y + 0.3, b.z, h.radius * 0.6, h.height - 0.6), null, `inside geometry at step ${i}`);
+  }
+});
+
+test("physics: flyers fly, climbers climb walls, brutes super-leap", () => {
+  // Flight
+  const a = HEROES.aegis;
+  const b = newBody(0, world.surfaceBelow(0, 0, 50, a.radius), 0);
+  stepBody(b, input({ flyToggle: true }), a, world, 1 / 60);
+  assert.equal(b.mode, "fly");
+  for (let i = 0; i < 120; i++) stepBody(b, input({ jump: true }), a, world, 1 / 60);
+  assert.ok(b.y > 15, `flew to ${b.y}`);
+
+  // Climb: find a building and run at it.
+  const bx = getCity().boxes.find((x) => x.kind === "building" && x.maxY > 40 && x.maxX - x.minX > 20)!;
+  const w = HEROES.weaver;
+  const cx = (bx.minX + bx.maxX) / 2;
+  const startZ = bx.maxZ + 6;
+  const c = newBody(cx, world.surfaceBelow(cx, startZ, 5, w.radius), startZ);
+  let climbed = false;
+  for (let i = 0; i < 600; i++) {
+    stepBody(c, input({ fwd: 1, yaw: 0, jump: i % 30 === 0 }), w, world, 1 / 60);
+    if (c.mode === "climb") climbed = true;
+  }
+  assert.ok(climbed, "entered climb");
+  assert.ok(c.y > 20, `climbed to ${c.y}`);
+
+  // Super leap
+  const g = HEROES.goliath;
+  const d = newBody(0, world.surfaceBelow(0, 0, 50, g.radius), 0);
+  for (let i = 0; i < 72; i++) stepBody(d, input({ jump: true }), g, world, 1 / 60);
+  let peak = d.y;
+  const y0 = d.y;
+  for (let i = 0; i < 120; i++) {
+    stepBody(d, input(), g, world, 1 / 60);
+    peak = Math.max(peak, d.y);
+  }
+  assert.ok(peak - y0 > 20, `leap height ${peak - y0}`);
+});
+
+test("protocol: pose encode/decode round trip and rejects garbage", () => {
+  const p = encodePose({ x: 1.234, y: 2, z: -3, vx: 0, vy: 1, vz: 0, yaw: 0.5, pitch: 0.1, mode: "swing", onGround: false, ax: 4, ay: 50, az: 6 }, 3);
+  const d = decodePose(p)!;
+  assert.equal(d.mode, "swing");
+  assert.equal(d.x, 1.23);
+  assert.equal(d.ay, 50);
+  assert.equal(d.epoch, 3);
+  assert.equal(decodePose(["a", 1]), null);
+  assert.equal(decodePose([1, 2, 3, 4, 5, 6, 7, 8, 99, 0, 0, 0, 0, 1]), null);
+  assert.equal(decodePose([1, 2, 3, 4, 5, 6, 7, 8, 0, NaN, 0, 0, 0, 1]), null);
+  assert.equal(decodePose([1, 2, 3, 4, 5, 6, 7, 8, 0, 0]), null, "too short");
+});
+
+test("combat: cooldowns, damage, KO credits and respawn", () => {
+  const m = new Match({ mode: "deathmatch", difficulty: "medium", seed: 7 }, world);
+  const a = m.addHero("A", "Alpha", "aegis");
+  const b = m.addHero("B", "Bravo", "goliath");
+  // Remove AI fill so the test is deterministic.
+  for (const p of [...m.heroes.values()]) if (p.bot) m.removeHero(p.id);
+  // Put both on open street, 12 m apart.
+  const s = getCity().spawns[0];
+  m.setPose("A", { x: s.x, y: s.y, z: s.z, vx: 0, vy: 0, vz: 0, yaw: 0, pitch: 0, mode: "ground", ground: true });
+  m.setPose("B", { x: s.x, y: s.y, z: s.z - 12, vx: 0, vy: 0, vz: 0, yaw: 0, pitch: 0, mode: "ground", ground: true });
+  a.protect = 0;
+  b.protect = 0;
+  // Primary works, an immediate second cast is on cooldown.
+  assert.equal(m.cast("A", "primary", b.x, b.y + 1.5, b.z), true);
+  assert.equal(m.cast("A", "primary", b.x, b.y + 1.5, b.z), false);
+  // Ultimate is not charged.
+  assert.equal(m.cast("A", "ultimate", b.x, b.y + 1.5, b.z), false);
+  const events: SimEvent[] = [];
+  for (let i = 0; i < 30; i++) {
+    m.update(1 / 30);
+    events.push(...m.drainEvents());
+  }
+  assert.ok(events.some((e) => e.t === "hit" && e.target === "B" && e.by === "A"), "repulsor hit B");
+  assert.ok(b.hp < b.maxHp);
+  assert.ok(a.ult > 0, "ult charge from damage");
+  // Finish B off.
+  let guard = 0;
+  while (b.alive && guard++ < 400) {
+    m.setPose("B", { x: s.x, y: s.y, z: s.z - 12, vx: 0, vy: 0, vz: 0, yaw: 0, pitch: 0, mode: "ground", ground: true });
+    m.cast("A", "primary", b.x, b.y + 1.5, b.z);
+    m.update(1 / 10);
+    events.push(...m.drainEvents());
+  }
+  assert.equal(b.alive, false);
+  assert.equal(a.kills, 1);
+  assert.equal(b.deaths, 1);
+  assert.ok(a.earned >= CREDITS.KO_PLAYER, `earned ${a.earned}`);
+  assert.ok(events.some((e) => e.t === "ko" && e.victim === "B" && e.killer === "A"));
+  assert.ok(events.some((e) => e.t === "credit" && e.id === "A"));
+  // Respawn after the timer
+  for (let i = 0; i < 60 * 6; i++) m.update(1 / 60);
+  assert.equal(b.alive, true);
+  assert.equal(b.hp, b.maxHp);
+});
+
+test("anti-cheat: teleports and wall clipping are rejected", () => {
+  const m = new Match({ mode: "freeroam", difficulty: "easy", seed: 3 }, world);
+  const p = m.addHero("P", "Player", "weaver");
+  // Burn off the respawn allowance.
+  for (let i = 0; i < 5; i++) m.update(0.1);
+  p.allowance = 0;
+  const r = m.validatePose(p, p.x + 300, p.y, p.z, 0.05);
+  assert.ok(r.corrected);
+  assert.ok(Math.hypot(r.x - p.x, r.z - p.z) < 20, "teleport clamped");
+  // Into a building
+  const bx = getCity().boxes.find((x) => x.kind === "building" && x.maxY > 30)!;
+  p.x = bx.maxX + 1.5;
+  p.z = (bx.minZ + bx.maxZ) / 2;
+  p.y = world.surfaceBelow(p.x, p.z, 2, 0.5);
+  const r2 = m.validatePose(p, bx.maxX - 1.5, p.y, p.z, 0.2);
+  assert.ok(r2.corrected, "moved into a wall");
+  assert.equal(world.overlap(r2.x, r2.y + 0.3, r2.z, 0.3, 1.4), null);
+});
+
+test("deathmatch with AI heroes: bots move, fight and score; no NaN", () => {
+  const m = new Match({ mode: "deathmatch", difficulty: "hard", seed: 11 }, world);
+  m.addHero("H", "Human", "volt");
+  assert.equal(m.heroes.size, 6, "filled with bots");
+  const start = new Map([...m.heroes.values()].map((p) => [p.id, { x: p.x, z: p.z }]));
+  let hits = 0;
+  let kos = 0;
+  for (let i = 0; i < 30 * 120; i++) {
+    m.update(1 / 30);
+    for (const e of m.drainEvents()) {
+      if (e.t === "hit") hits++;
+      if (e.t === "ko") kos++;
+    }
+  }
+  for (const p of m.heroes.values()) {
+    assert.ok(Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z), `${p.id} NaN`);
+    assert.ok(p.y > -20, `${p.id} fell out of the world`);
+  }
+  const moved = [...m.heroes.values()].filter((p) => p.bot && Math.hypot(p.x - start.get(p.id)!.x, p.z - start.get(p.id)!.z) > 10).length;
+  assert.ok(moved >= 3, `bots moved: ${moved}`);
+  assert.ok(hits > 20, `hits ${hits}`);
+  assert.ok(kos > 0, `kos ${kos}`);
+});
+
+test("siege: waves spawn machines, clearing them pays credits", () => {
+  const m = new Match({ mode: "siege", difficulty: "easy", seed: 5 }, world);
+  const p = m.addHero("P", "Player", "solara");
+  const events: SimEvent[] = [];
+  for (let i = 0; i < 30 * 10; i++) {
+    m.update(1 / 30);
+    events.push(...m.drainEvents());
+  }
+  assert.ok(events.some((e) => e.t === "wave" && e.wave === 1), "wave 1 started");
+  for (let i = 0; i < 30 * 8; i++) m.update(1 / 30);
+  assert.ok(m.machines.size > 0, "machines spawned");
+  // Destroy every machine through the damage pipeline.
+  const earned0 = p.earned;
+  for (const mc of [...m.machines.values()]) m.damage(mc.id, 1e6, "P", mc.x, mc.y, mc.z, false);
+  for (let i = 0; i < 30; i++) {
+    m.update(1 / 30);
+    events.push(...m.drainEvents());
+  }
+  assert.ok(events.some((e) => e.t === "waveClear" && e.wave === 1), "wave cleared");
+  assert.ok(p.earned > earned0, "credits for machines + wave");
+});
+
+test("team battle: KO limit ends the match and the winning team is paid", () => {
+  const m = new Match({ mode: "team", difficulty: "medium", seed: 9 }, world);
+  const a = m.addHero("A", "A", "aegis");
+  const teams = new Set([...m.heroes.values()].map((p) => p.team));
+  assert.deepEqual([...teams].sort(), [0, 1]);
+  m.match.team0 = a.team === 0 ? m.mode.koLimit : 0;
+  m.match.team1 = a.team === 1 ? m.mode.koLimit : 0;
+  const before = a.earned;
+  m.update(1 / 30);
+  const ev = m.drainEvents();
+  assert.equal(m.match.phase, "ended");
+  assert.ok(ev.some((e) => e.t === "matchEnd"));
+  assert.equal(m.getResult()!.winner, a.team === 0 ? "ALPHA" : "BRAVO");
+  assert.ok(a.earned >= before + CREDITS.WIN * 0.99);
+});
