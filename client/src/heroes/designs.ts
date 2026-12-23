@@ -9,7 +9,7 @@ import { type Geo, type Prof, profR, type Pts2, type TF, twoSided, type V3, xf }
 import type { MatKey, MatSpec, RigBuilder } from "./rig";
 
 export type FlyArms = "sides" | "forward" | "oneForward";
-export type FxKind = "thrusters" | "sparks" | "flameHair" | "flameJets" | "wind" | "orbs" | "halo" | "wings" | "vapor";
+export type FxKind = "thrusters" | "sparks" | "flameHair" | "flameJets" | "wind" | "orbs" | "halo" | "wings";
 export type Mount = "chest" | "wristL" | "wristR" | "podL" | "podR" | "back";
 export interface MountDef {
   bone: string;
@@ -39,8 +39,6 @@ export interface Design {
   mounts?: Partial<Record<Mount, MountDef>>;
   /** Folding shoulder pods + wrist lasers (bones podR/podL/lzR/lzL). */
   gadgets?: boolean;
-  /** Boost vapor-cone tint. */
-  coneTint?: string;
 }
 
 const STYLE: Style = { fly: "forward", hunch: 0, heavy: false, armsOut: 0.13, bow: false, flicker: null };
@@ -177,7 +175,10 @@ function aegis(b: RigBuilder): Design {
   pl("pelvis", J.pelv, 0.08, 0.025, 0.012, 0, PI * 2 - 0.01, DK, { t: dzP, seg: 16, n: 2 });
   b.add("metal", "pelvis", g.box(0.07, 0.04, 0.02, { p: [0, 0.052, J.pelvFront(0.052) - 0.014] }, 0.006), SIL);
   b.add("glow", "pelvis", g.box(0.04, 0.012, 0.01, { p: [0, 0.052, J.pelvFront(0.052) - 0.025] }), GL);
-  pl("pelvis", J.pelv, 0.018, -0.105, 0.01, 0, 1.05, GM, { t: dzP, seg: 4 });
+  pl("pelvis", J.pelv, 0.018, -0.12, 0.012, 0, 1.6, GM, { t: dzP, seg: 6 });
+  // seat plate + side hip plates: no undersuit showing between the legs
+  pl("pelvis", J.pelv, 0.018, -0.12, 0.012, PI, 1.9, MID, { t: dzP, seg: 6 });
+  for (const s of [1, -1]) pl("pelvis", J.pelv, 0.02, -0.09, 0.011, s * PI / 2, 1.4, GM, { t: dzP, seg: 4 });
   for (const s of [1, -1]) {
     b.add("metal", "pelvis", g.box(0.025, 0.13, 0.12, { p: [s * 0.15, -0.03, 0], r: [0, 0, s * 0.12] }, 0.01), GM);
     b.add("metal", "pelvis", g.box(0.012, 0.1, 0.08, { p: [s * 0.165, -0.03, 0], r: [0, 0, s * 0.12] }, 0.004), SIL);
@@ -223,10 +224,14 @@ function aegis(b: RigBuilder): Design {
     b.add("glow", `sh${n}`, g.torus(0.06, 0.004, { p: [s * 0.04, 0.05, 0], r: [PI / 2, 0, -s * 0.3], s: [1, 1.06, 1] }, PI * 0.9, 3, 14), GL);
     pl(`sh${n}`, J.upper, 0.012, -0.04, 0.036, s * PI / 2, 2.7, GM, { seg: 7, n: 2, th: 0.012 });
     pl(`sh${n}`, J.upper, -0.036, -0.082, 0.028, s * PI / 2, 2.45, MID, { seg: 7, n: 2, th: 0.012 });
-    // upper arm: outer plate + bicep band
-    pl(`sh${n}`, J.upper, -0.1, -0.235, 0.012, s * PI / 2, 1.9, GM, { seg: 5 });
-    pl(`sh${n}`, J.upper, -0.1, -0.235, 0.01, -s * PI / 2, 1.2, MID, { seg: 4 });
-    // elbow cop (recessed joint shows the undersuit around it)
+    // upper arm: outer + inner plates wrap the whole arm from the pauldron down
+    // to the elbow (only thin panel seams left), closed by an elbow-top ring
+    const uL = J.upperL;
+    pl(`sh${n}`, J.upper, -0.07, -(uL - 0.03), 0.012, s * PI / 2, 3.45, GM, { seg: 8 });
+    pl(`sh${n}`, J.upper, -0.075, -(uL - 0.035), 0.01, -s * PI / 2, 2.95, MID, { seg: 7 });
+    b.add("metal", `sh${n}`, g.lathe(band(J.upper, -(uL - 0.04), -(uL + 0.004), 0.016, 2), undefined, 14), GM);
+    // elbow: joint ring under the cop, so no undersuit gap when the arm bends
+    b.add("metal", `el${n}`, g.lathe(band(J.fore, 0.012, -0.045, 0.012, 3), undefined, 14), MID);
     b.add("metal", `el${n}`, g.dome(0.042, 1.1, { p: [0, 0.0, 0.035], r: [-PI / 2, 0, 0], s: [1, 1, 0.75] }, 8), SIL);
     // forearm housing: two half-shells with side seams + wrist cuff
     pl(`el${n}`, J.fore, -0.035, -0.205, 0.016, 0, 2.95, SIL, { th: 0.018, seg: 6 });
@@ -247,24 +252,33 @@ function aegis(b: RigBuilder): Design {
     b.add("suit", `ha${n}`, g.cyl(0.027, 0.027, 0.006, { p: [-s * 0.036, -0.058, -0.004], r: [0, 0, PI / 2] }, 12), DK);
     b.add("glow", `ha${n}`, g.cyl(0.021, 0.021, 0.008, { p: [-s * 0.038, -0.058, -0.004], r: [0, 0, PI / 2] }, 12), GL);
 
-    // ---- thighs: front + outer plates, hip joint cap
-    pl(`th${n}`, J.thigh, -0.02, -0.33, 0.013, 0, 1.7, GM, { seg: 5 });
-    pl(`th${n}`, J.thigh, 0.02, -0.29, 0.015, s * PI / 2, 1.05, SIL, { seg: 4 });
-    pl(`th${n}`, J.thigh, -0.05, -0.32, 0.01, PI, 1.4, MID, { seg: 4 });
-    b.add("glow", `th${n}`, g.box(0.006, 0.18, 0.008, { p: [s * (profR(J.thigh, -0.15) + 0.02), -0.15, 0] }), GL);
-    // knee: layered cop
+    // ---- thighs: hip ring, then front / outer / back / inner plates wrapping
+    // the whole thigh down to the knee ring
+    const tL = J.thighL;
+    b.add("metal", `th${n}`, g.lathe(band(J.thigh, 0.035, -0.03, 0.016, 3), { s: [1, 1, 0.96] }, 16), MID);
+    pl(`th${n}`, J.thigh, -0.02, -(tL - 0.04), 0.014, 0, 2.05, GM, { seg: 6 });
+    pl(`th${n}`, J.thigh, 0.02, -(tL - 0.07), 0.017, s * PI / 2, 1.5, SIL, { seg: 5 });
+    pl(`th${n}`, J.thigh, -0.04, -(tL - 0.04), 0.012, PI, 1.95, MID, { seg: 6 });
+    pl(`th${n}`, J.thigh, -0.04, -(tL - 0.05), 0.011, -s * PI / 2, 1.25, GM, { seg: 4 });
+    b.add("glow", `th${n}`, g.box(0.006, 0.18, 0.008, { p: [s * (profR(J.thigh, -0.15) + 0.022), -0.15, 0] }), GL);
+    // knee: joint ring (bridges thigh and shin armour) + layered cop
+    b.add("metal", `kn${n}`, g.lathe(band(J.shin, 0.07, -0.09, 0.017, 4), undefined, 16), GM);
     b.add("metal", `kn${n}`, g.box(0.088, 0.09, 0.04, { p: [0, 0.0, -0.066], r: [0.12, 0, 0] }, 0.016), SIL);
     b.add("metal", `kn${n}`, g.box(0.07, 0.05, 0.03, { p: [0, -0.055, -0.07], r: [0.3, 0, 0] }, 0.012), GM);
-    // shin greave + calf plate + glow strip
-    pl(`kn${n}`, J.shin, -0.075, -0.355, 0.014, 0, 2.6, SIL, { seg: 6, th: 0.016 });
-    pl(`kn${n}`, J.shin, -0.06, -0.33, 0.012, PI, 2.4, GM, { seg: 6 });
-    b.add("glow", `kn${n}`, g.box(0.008, 0.13, 0.008, { p: [0, -0.21, -(profR(J.shin, -0.21) + 0.031)] }), GL);
+    // shin greave + calf plate wrap the whole shin; ankle cuff closes it at the boot
+    const sL = J.shinL;
+    pl(`kn${n}`, J.shin, -0.07, -(sL - 0.06), 0.015, 0, 3.3, SIL, { seg: 8, th: 0.016 });
+    pl(`kn${n}`, J.shin, -0.06, -(sL - 0.065), 0.012, PI, 3.15, GM, { seg: 8 });
+    b.add("metal", `kn${n}`, g.lathe(band(J.shin, -(sL - 0.075), -(sL + 0.005), 0.02, 2), undefined, 14), GM);
+    b.add("glow", `kn${n}`, g.box(0.008, 0.13, 0.008, { p: [0, -0.21, -(profR(J.shin, -0.21) + 0.032)] }), GL);
     // ---- armoured boots with sole thrusters
     const f = P.foot;
     b.add("metal", `ft${n}`, g.box(0.1 * f, 0.095, 0.245 * f, { p: [0, -0.034, -0.05 * f] }, 0.042), GM);
     b.add("metal", `ft${n}`, g.box(0.092 * f, 0.052, 0.1 * f, { p: [0, -0.016, -0.14 * f], r: [0.28, 0, 0] }, 0.024), SIL);
     b.add("metal", `ft${n}`, g.box(0.07 * f, 0.05, 0.06, { p: [0, -0.02, 0.055], r: [-0.2, 0, 0] }, 0.02), SIL);
-    b.add("metal", `ft${n}`, g.lathe(band(J.shin, -0.355, -0.43, 0.02, 2), undefined, 12), GM);
+    // boot collar around the ankle (foot-bone local: the ankle is the origin)
+    const ar = profR(J.shin, -(sL - 0.01));
+    b.add("metal", `ft${n}`, g.lathe([[ar + 0.016, 0.05], [ar + 0.026, 0.02], [ar + 0.028, -0.01], [ar + 0.022, -0.035]], undefined, 14), SIL);
     b.add("suit", `ft${n}`, g.box(0.09 * f, 0.012, 0.225 * f, { p: [0, -0.082, -0.05 * f] }, 0.005), DK);
     for (const z of [-0.012, -0.11 * f]) {
       b.add("metal", `ft${n}`, g.torus(0.026, 0.006, { p: [0, -0.094, z], r: [PI / 2, 0, 0] }, PI * 2, 4, 14), MID);
@@ -306,9 +320,8 @@ function aegis(b: RigBuilder): Design {
       glow2: { color: "#bff6ff", ei: 1.6 },
     },
     style: { ...STYLE, fly: "sides" },
-    fx: ["thrusters", "vapor"],
+    fx: ["thrusters"],
     gadgets: true,
-    coneTint: "#cfefff",
     jets: [
       { bone: "ftR", p: [0, -0.096, -0.012], len: 1.05 },
       { bone: "ftL", p: [0, -0.096, -0.012], len: 1.05 },
@@ -703,8 +716,7 @@ function blaze(b: RigBuilder): Design {
     J,
     mats: { suit: { rough: 0.92, metal: 0 }, metal: { rough: 0.45, metal: 0.6 }, glow: { color: G, ei: 3 }, glow2: { color: O, ei: 2.3 } },
     style: { ...STYLE, fly: "oneForward", flicker: "fire" },
-    fx: ["flameHair", "flameJets", "vapor"],
-    coneTint: "#ffb070",
+    fx: ["flameHair", "flameJets"],
     jets: [
       { bone: "ftR", p: [0, -0.088, -0.03] },
       { bone: "ftL", p: [0, -0.088, -0.03] },
@@ -820,8 +832,7 @@ function tempest(b: RigBuilder): Design {
     J,
     mats: { suit: { rough: 0.7 }, metal: { rough: 0.22, metal: 0.8 }, glow: { color: c.glow, ei: 2.2 } },
     style: { ...STYLE, fly: "forward" },
-    fx: ["wind", "vapor"],
-    coneTint: "#bdf3ff",
+    fx: ["wind"],
   };
 }
 
@@ -1106,8 +1117,7 @@ function solara(b: RigBuilder): Design {
     J,
     mats: { suit: { rough: 0.55 }, metal: { rough: 0.22, metal: 0.85 }, glow: { color: c.glow, ei: 2.5 } },
     style: { ...STYLE, fly: "forward" },
-    fx: ["halo", "wings", "vapor"],
-    coneTint: "#ffe3a0",
+    fx: ["halo", "wings"],
   };
 }
 

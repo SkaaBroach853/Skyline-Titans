@@ -233,6 +233,152 @@ class Particles {
 }
 
 // ---------------------------------------------------------------------------
+// Mist: soft, normal-blended condensation puffs (vapor cones, sonic wisps).
+// Unlike the additive sparks these read as real white cloud, not glow.
+// ---------------------------------------------------------------------------
+const MAX_MIST = 600;
+
+class Mist {
+  readonly points: THREE.Points;
+  private pos = new Float32Array(MAX_MIST * 3);
+  private vel = new Float32Array(MAX_MIST * 3);
+  private size = new Float32Array(MAX_MIST);
+  private size0 = new Float32Array(MAX_MIST);
+  private grow = new Float32Array(MAX_MIST);
+  private life = new Float32Array(MAX_MIST);
+  private maxLife = new Float32Array(MAX_MIST);
+  private alpha = new Float32Array(MAX_MIST);
+  private peak = new Float32Array(MAX_MIST);
+  private drag = new Float32Array(MAX_MIST);
+  private seed = new Float32Array(MAX_MIST);
+  private col = new Float32Array(MAX_MIST * 3).fill(1);
+  private next = 0;
+  private live = 0;
+  private geo = new THREE.BufferGeometry();
+  budget: number;
+
+  constructor(budget: number) {
+    this.budget = Math.min(MAX_MIST, budget);
+    for (let i = 0; i < MAX_MIST; i++) this.seed[i] = Math.random() * 100;
+    this.geo.setAttribute("position", new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
+    this.geo.setAttribute("size", new THREE.BufferAttribute(this.size, 1).setUsage(THREE.DynamicDrawUsage));
+    this.geo.setAttribute("alpha", new THREE.BufferAttribute(this.alpha, 1).setUsage(THREE.DynamicDrawUsage));
+    this.geo.setAttribute("seed", new THREE.BufferAttribute(this.seed, 1));
+    this.geo.setAttribute("tint", new THREE.BufferAttribute(this.col, 3).setUsage(THREE.DynamicDrawUsage));
+    const mat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: { uScale: { value: 600 } },
+      vertexShader: /* glsl */ `
+        attribute float size;
+        attribute float alpha;
+        attribute float seed;
+        attribute vec3 tint;
+        varying float vAlpha;
+        varying float vSeed;
+        varying vec3 vTint;
+        uniform float uScale;
+        void main() {
+          vAlpha = alpha;
+          vTint = tint;
+          vSeed = seed;
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = alpha <= 0.0 ? 0.0 : size * uScale / max(0.5, -mv.z);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: /* glsl */ `
+        varying float vAlpha;
+        varying float vSeed;
+        varying vec3 vTint;
+        float h2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        float n2(vec2 p) {
+          vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(h2(i), h2(i + vec2(1.0, 0.0)), f.x), mix(h2(i + vec2(0.0, 1.0)), h2(i + vec2(1.0, 1.0)), f.x), f.y);
+        }
+        void main() {
+          vec2 d = gl_PointCoord - 0.5;
+          float r = length(d) * 2.0;
+          if (r > 1.0) discard;
+          vec2 q = gl_PointCoord * 3.0 + vSeed;
+          float cl = n2(q) * 0.55 + n2(q * 2.1) * 0.3 + n2(q * 4.3) * 0.15;
+          // very soft edge so neighbouring puffs merge into one cloud
+          float a = pow(clamp(1.0 - r, 0.0, 1.0), 1.6) * (0.6 + 0.55 * cl);
+          a *= smoothstep(0.0, 0.35, 1.0 - r + (cl - 0.5) * 0.5);
+          // sun from above: lit tops, slightly blue-grey undersides
+          vec3 col = vTint * mix(vec3(0.76, 0.8, 0.86), vec3(1.0, 1.0, 0.98), clamp(1.0 - gl_PointCoord.y + cl * 0.3, 0.0, 1.0));
+          gl_FragColor = vec4(col, a * vAlpha);
+          #include <colorspace_fragment>
+        }`,
+    });
+    this.points = new THREE.Points(this.geo, mat);
+    this.points.frustumCulled = false;
+    this.points.renderOrder = 9;
+  }
+
+  setScale(h: number) {
+    (this.points.material as THREE.ShaderMaterial).uniforms.uScale.value = h * 0.6;
+  }
+
+  /** One puff: size grows by `grow`, opacity peaks at `peak` then dissolves. */
+  emit(x: number, y: number, z: number, vx: number, vy: number, vz: number, size: number, life: number, peak = 0.7, grow = 2.2, drag = 2.5, tint?: THREE.Color) {
+    const i = this.next;
+    this.next = (this.next + 1) % this.budget;
+    const o = i * 3;
+    this.col[o] = tint ? tint.r : 1;
+    this.col[o + 1] = tint ? tint.g : 1;
+    this.col[o + 2] = tint ? tint.b : 1;
+    (this.geo.getAttribute("tint") as THREE.BufferAttribute).needsUpdate = true;
+    this.pos[o] = x;
+    this.pos[o + 1] = y;
+    this.pos[o + 2] = z;
+    this.vel[o] = vx;
+    this.vel[o + 1] = vy;
+    this.vel[o + 2] = vz;
+    this.size0[i] = size;
+    this.size[i] = size;
+    this.grow[i] = grow;
+    this.life[i] = life;
+    this.maxLife[i] = life;
+    this.peak[i] = peak;
+    this.drag[i] = drag;
+    this.alpha[i] = 0.001;
+    this.live = Math.max(this.live, 1);
+  }
+
+  update(dt: number) {
+    if (this.live === 0) return;
+    let live = 0;
+    for (let i = 0; i < this.budget; i++) {
+      if (this.life[i] <= 0) {
+        if (this.alpha[i] !== 0) this.alpha[i] = 0;
+        continue;
+      }
+      live++;
+      this.life[i] -= dt;
+      const o = i * 3;
+      const k = Math.exp(-this.drag[i] * dt);
+      this.vel[o] *= k;
+      this.vel[o + 1] = this.vel[o + 1] * k + 0.4 * dt;
+      this.vel[o + 2] *= k;
+      this.pos[o] += this.vel[o] * dt;
+      this.pos[o + 1] += this.vel[o + 1] * dt;
+      this.pos[o + 2] += this.vel[o + 2] * dt;
+      const f = 1 - Math.max(0, this.life[i] / this.maxLife[i]);
+      this.size[i] = this.size0[i] * (1 + (this.grow[i] - 1) * (1 - Math.pow(1 - f, 2)));
+      // condense fast, evaporate slowly
+      this.alpha[i] = this.peak[i] * Math.min(1, f / 0.08) * Math.pow(1 - f, 1.6);
+    }
+    this.live = live;
+    for (const name of ["position", "size", "alpha"]) (this.geo.getAttribute(name) as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  dispose() {
+    this.geo.dispose();
+    (this.points.material as THREE.Material).dispose();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Debris: instanced tumbling chunks with gravity and a ground bounce
 // ---------------------------------------------------------------------------
 class Debris {
@@ -388,6 +534,14 @@ interface AreaVisual {
 }
 
 const tmpV = new THREE.Vector3();
+const _bu = new THREE.Vector3();
+const _bv = new THREE.Vector3();
+/** Two unit vectors perpendicular to (nx, ny, nz), into _bu / _bv. */
+function basis(nx: number, ny: number, nz: number) {
+  if (Math.abs(ny) < 0.9) _bu.set(nz, 0, -nx).normalize();
+  else _bu.set(1, 0, 0);
+  _bv.set(ny * _bu.z - nz * _bu.y, nz * _bu.x - nx * _bu.z, nx * _bu.y - ny * _bu.x).normalize();
+}
 const tmpC = new THREE.Color();
 
 export class Effects {
@@ -400,14 +554,18 @@ export class Effects {
   private lines = new Map<string, THREE.Mesh>();
   private beams = new Map<string, { mesh: THREE.Group; seen: boolean }>();
   private debris: Debris;
-  private smokeMat = new THREE.MeshLambertMaterial({ color: 0x8a8580, transparent: true, opacity: 0.5, depthWrite: false });
-  private vaporMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.4, depthWrite: false, side: THREE.DoubleSide });
+  private mist: Mist;
+  /** Screen-space refraction (shockwaves); set by the game. */
+  distort: { shock(x: number, y: number, z: number, radius: number, life: number, strength?: number): void } | null = null;
+  private ground: (x: number, z: number) => number = () => 0;
 
   constructor(quality: "low" | "medium" | "high") {
     this.particles = new Particles(quality === "low" ? 1200 : quality === "medium" ? 2500 : 4000);
     this.root.add(this.particles.points);
     this.debris = new Debris(quality === "low" ? 120 : quality === "medium" ? 260 : 420);
     this.root.add(this.debris.mesh);
+    this.mist = new Mist(quality === "low" ? 220 : quality === "medium" ? 420 : 600);
+    this.root.add(this.mist.points);
     const nLights = quality === "low" ? 0 : 4;
     for (let i = 0; i < nLights; i++) {
       const l = new THREE.PointLight(0xffffff, 0, 30, 2);
@@ -419,11 +577,13 @@ export class Effects {
 
   setViewportHeight(h: number) {
     this.particles.setScale(h);
+    this.mist.setScale(h);
   }
 
   /** Terrain height lookup so debris settles on the ground. */
   setGround(fn: (x: number, z: number) => number) {
     this.debris.ground = fn;
+    this.ground = fn;
   }
 
   // ---- particles ----------------------------------------------------------
@@ -826,62 +986,83 @@ export class Effects {
       } else l.light.intensity = l.power * 60 * (1 - f) * (1 - f);
     }
     this.particles.update(dt);
+    this.mist.update(dt);
     this.debris.update(dt);
   }
 
   // ---- supersonic flight --------------------------------------------------
-  /** Expanding pressure ring behind a fast flier, facing along its velocity. */
+  /**
+   * Transonic flight (called ~20x/s): condensation wisps peel off the body
+   * in a ring around the flight path and hang in the air behind; now and
+   * then a faint pressure ripple bends the view.
+   */
   sonicRing(x: number, y: number, z: number, vx: number, vy: number, vz: number, strength: number) {
     const sp = Math.hypot(vx, vy, vz) || 1;
-    const m = new THREE.Mesh(GEO.ring, glowMat(0xcfeaff, 0.5));
-    m.position.set(x, y, z);
-    m.lookAt(x + vx / sp, y + vy / sp, z + vz / sp);
-    m.rotateX(Math.PI / 2);
-    const r0 = 0.8 + strength * 0.6;
-    this.addTimed(m, 0.45, (f, o) => {
-      o.scale.setScalar(r0 + f * (3 + strength * 3));
-      ((o as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = 0.5 * (1 - f) * (1 - f);
-    });
+    const nx = vx / sp;
+    const ny = vy / sp;
+    const nz = vz / sp;
+    basis(nx, ny, nz);
+    const n = 2 + Math.round(strength);
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 0.9 + Math.random() * 0.6;
+      const ox = (_bu.x * Math.cos(a) + _bv.x * Math.sin(a)) * r;
+      const oy = (_bu.y * Math.cos(a) + _bv.y * Math.sin(a)) * r;
+      const oz = (_bu.z * Math.cos(a) + _bv.z * Math.sin(a)) * r;
+      // left behind in the air: almost no velocity, a slight outward roll
+      this.mist.emit(x + ox, y + oy, z + oz, ox * 1.5 + vx * 0.04, oy * 1.5 + vy * 0.04, oz * 1.5 + vz * 0.04, 0.7 + Math.random() * 0.5, 0.35 + Math.random() * 0.3, 0.32 + 0.12 * strength, 2.4, 4);
+    }
+    if (Math.random() < 0.08 + 0.05 * strength) this.distort?.shock(x, y, z, 7 + 4 * strength, 0.35, 0.25 + 0.15 * strength);
   }
 
-  /** Sonic boom: vapor cone, a big shock ring, a flash and a puff. */
+  /**
+   * Sonic boom: a refractive pressure shell races outward (screen-space
+   * distortion, not a mesh), a Prandtl-Glauert condensation collar flashes
+   * into existence around the hero and evaporates, and if it happens near the
+   * ground the blast kicks up a ring of dust.
+   */
   sonicBoom(x: number, y: number, z: number, vx: number, vy: number, vz: number) {
     const sp = Math.hypot(vx, vy, vz) || 1;
     const nx = vx / sp;
     const ny = vy / sp;
     const nz = vz / sp;
-    // Vapor cone (Prandtl-Glauert style), apex forward around the hero.
-    const coneGeo = new THREE.ConeGeometry(2.6, 4.5, 28, 1, true);
-    coneGeo.rotateX(-Math.PI / 2);
-    const cone = new THREE.Mesh(coneGeo, this.vaporMat.clone());
-    cone.position.set(x - nx * 1.5, y - ny * 1.5, z - nz * 1.5);
-    cone.lookAt(x - nx * 10, y - ny * 10, z - nz * 10);
-    this.addTimed(cone, 0.7, (f, o) => {
-      o.scale.set(1 + f * 1.4, 1 + f * 1.4, 1 + f * 0.6);
-      ((o as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = 0.55 * (1 - f) * (1 - f);
-      if (f >= 0.99) coneGeo.dispose();
-    });
-    for (let i = 0; i < 3; i++) {
-      const ring = new THREE.Mesh(GEO.ring, glowMat(i === 0 ? 0xffffff : 0xa8d8ff, 0.7));
-      ring.position.set(x, y, z);
-      ring.lookAt(x + nx, y + ny, z + nz);
-      ring.rotateX(Math.PI / 2);
-      const delay = i * 0.08;
-      this.addTimed(ring, 0.9 + delay, (f, o) => {
-        const g = Math.max(0, (f * (0.9 + delay) - delay) / 0.9);
-        o.scale.setScalar(1 + g * (14 + i * 6));
-        ((o as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = g <= 0 ? 0 : 0.7 * (1 - g) * (1 - g);
-      });
+    this.distort?.shock(x, y, z, 75, 1.15, 1);
+    this.distort?.shock(x - nx * 4, y - ny * 4, z - nz * 4, 32, 0.6, 0.55);
+    // condensation collar: a bell of vapor flaring back from the hero, made of
+    // big overlapping soft puffs so it reads as one cloud
+    basis(nx, ny, nz);
+    const count = this.mist.budget < 300 ? 26 : 44;
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const back = Math.pow(Math.random(), 1.4) * 4.5;
+      const r = (1.6 + back * 0.75) * (0.8 + Math.random() * 0.35);
+      const cu = Math.cos(a);
+      const sv = Math.sin(a);
+      const ox = (_bu.x * cu + _bv.x * sv) * r - nx * back;
+      const oy = (_bu.y * cu + _bv.y * sv) * r - ny * back;
+      const oz = (_bu.z * cu + _bv.z * sv) * r - nz * back;
+      const out = 2.5 + Math.random() * 2.5;
+      this.mist.emit(
+        x + ox, y + oy, z + oz,
+        (ox / r) * out + vx * 0.06, (oy / r) * out + vy * 0.06, (oz / r) * out + vz * 0.06,
+        2.6 + Math.random() * 1.6, 0.8 + Math.random() * 0.6, 0.42 - back * 0.04, 2.2, 2.2,
+      );
     }
-    // Spherical shock shell
-    const shell = new THREE.Mesh(GEO.lowSphere, glowMat(0xdff2ff, 0.25));
-    shell.position.set(x, y, z);
-    this.addTimed(shell, 0.5, (f, o) => {
-      o.scale.setScalar(2 + f * 22);
-      ((o as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = 0.25 * (1 - f);
-    });
-    this.burst(x, y, z, 0xeaf6ff, 40, 14, 0.6, 0.9, 0);
-    this.flash(x, y, z, 0xcfe8ff, 5, 0.3);
+    // the bang: a brief white pop, not a glow ball
+    this.flash(x, y, z, 0xeaf4ff, 3, 0.12);
+    // blast reaching the ground: a ring of dust racing outward
+    const gy = this.ground(x, z);
+    const h = y - gy;
+    if (h < 30) {
+      const k = 1 - h / 30;
+      const n = Math.round(12 + 18 * k);
+      tmpC.setRGB(0.78, 0.72, 0.64);
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * Math.PI * 2 + Math.random() * 0.3;
+        const sp2 = 12 + Math.random() * 10;
+        this.mist.emit(x + Math.cos(a) * 3, gy + 0.8 + Math.random(), z + Math.sin(a) * 3, Math.cos(a) * sp2, 0.6 + Math.random() * 1.5, Math.sin(a) * sp2, 3 + Math.random() * 2, 1.6 + Math.random() * 0.8, 0.3 + 0.25 * k, 2.6, 1.4, tmpC);
+      }
+    }
   }
 
   // ---- destruction --------------------------------------------------------
@@ -891,29 +1072,19 @@ export class Effects {
     this.burst(x, y, z, 0xffd9a0, Math.min(16, count), speed * 0.6, 0.3, 0.4, 8);
   }
 
-  /** Slow, billowing dust/smoke cloud (normal-blended, lit). */
+  /** Slow, billowing dust/smoke cloud (soft, normal-blended puffs). */
   dust(x: number, y: number, z: number, radius: number, life = 3, color = 0x8a8580) {
-    const n = Math.max(3, Math.min(14, Math.round(radius / 3)));
+    const n = Math.max(4, Math.min(18, Math.round(radius / 2)));
+    tmpC.setHex(color);
     for (let i = 0; i < n; i++) {
-      const m = new THREE.Mesh(GEO.lowSphere, this.smokeMat.clone());
-      (m.material as THREE.MeshLambertMaterial).color.setHex(color);
       const a = Math.random() * Math.PI * 2;
       const r = Math.random() * radius * 0.7;
-      const px = x + Math.cos(a) * r;
-      const pz = z + Math.sin(a) * r;
-      const py = y + Math.random() * radius * 0.4;
-      const s0 = radius * (0.25 + Math.random() * 0.2);
-      const rise = 2 + Math.random() * 5;
-      const drift = { x: Math.cos(a) * (2 + Math.random() * 4), z: Math.sin(a) * (2 + Math.random() * 4) };
-      m.position.set(px, py, pz);
-      const lf = life * (0.7 + Math.random() * 0.6);
-      this.addTimed(m, lf, (f, o, dt) => {
-        o.scale.setScalar(s0 * (0.6 + f * 1.6));
-        o.position.y += rise * dt * (1 - f);
-        o.position.x += drift.x * dt * (1 - f);
-        o.position.z += drift.z * dt * (1 - f);
-        ((o as THREE.Mesh).material as THREE.MeshLambertMaterial).opacity = 0.55 * Math.min(1, f * 6) * (1 - f);
-      });
+      const out = 2 + Math.random() * 4;
+      this.mist.emit(
+        x + Math.cos(a) * r, y + Math.random() * radius * 0.35, z + Math.sin(a) * r,
+        Math.cos(a) * out, 2 + Math.random() * 4, Math.sin(a) * out,
+        radius * (0.45 + Math.random() * 0.35), life * (0.7 + Math.random() * 0.6), 0.7, 2.2, 0.8, tmpC,
+      );
     }
   }
 
@@ -949,8 +1120,7 @@ export class Effects {
     for (const m of this.lines.values()) (m.material as THREE.Material).dispose();
     this.particles.dispose();
     this.debris.dispose();
-    this.smokeMat.dispose();
-    this.vaporMat.dispose();
+    this.mist.dispose();
     this.root.removeFromParent();
   }
 }

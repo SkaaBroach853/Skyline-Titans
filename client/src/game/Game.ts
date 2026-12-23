@@ -391,6 +391,7 @@ export class Game {
       this.hud.publish();
     };
     this.effects = new Effects(engine.quality);
+    this.effects.distort = engine.distort;
     engine.scene.add(this.effects.root);
     this.overlay = new Overlay(container);
     this.fleet = new VehicleFleet(
@@ -555,6 +556,10 @@ export class Game {
 
   private lateUpdate(dt: number) {
     this.overlay.update(dt, this.engine.camera);
+    // jet heat haze (screen-space refraction behind every nearby flier)
+    const sink = this.engine.distort.addHeat;
+    this.model?.collectHeat(sink);
+    for (const r of this.heroes.values()) r.model.collectHeat(sink);
     this.mapT -= dt;
     if (this.mapT <= 0) {
       this.mapT = 1 / 15;
@@ -824,7 +829,8 @@ export class Game {
     let ringT = (local ? this.ringT : (r?.ringT ?? 0)) - dt;
     if (flying && sp > SONIC_RING) {
       if (ringT <= 0) {
-        ringT = 0.07;
+        // transonic: wisps of condensation peel off the body, and a faint pressure ripple
+        ringT = 0.05;
         const k = 1.2 / sp;
         this.effects.sonicRing(x - vx * k, y - vy * k, z - vz * k, vx, vy, vz, Math.min(2, (sp - SONIC_RING) / 30));
       }
@@ -1871,6 +1877,7 @@ export class Game {
   }
 
   dispose() {
+    this.engine.distort.clear();
     for (const d of this.disposers) d();
     window.removeEventListener("resize", this.resize);
     this.input.dispose();

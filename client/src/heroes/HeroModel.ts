@@ -13,7 +13,7 @@ import * as THREE from "three";
 import { abilityOf, FLAG, HEROES, type HeroId, type MoveMode, type Slot } from "@st/shared";
 import type { Joints } from "./body";
 import { buildDesign, type Design, type Mount, type Style } from "./designs";
-import { createFx, type Fx, type FxCtx, type FxHost } from "./fx";
+import { createFx, type Fx, type FxCtx, type FxHost, type HeatSink } from "./fx";
 import { Geo } from "./geom";
 import { instantiate, MAT_KEYS, makeMat, type MatKey, RigBuilder, type RigInstance, type RigTemplate } from "./rig";
 import { shieldMaterial, statusStars } from "./status";
@@ -278,7 +278,6 @@ export class HeroModel {
   private mAcc = 0;
   private mLat = 0;
   private boostAmt = 0;
-  private coneAmt = 0;
 
   // gadgets (aegis: folding missile pods + wrist lasers)
   private readonly gadgets: { podR: THREE.Bone; podL: THREE.Bone; lzR: THREE.Bone; lzL: THREE.Bone; rest: THREE.Vector3[] } | null;
@@ -388,12 +387,11 @@ export class HeroModel {
       },
       holder: this.scaler,
       jets: d.jets ?? [],
-      coneTint: new THREE.Color(d.coneTint ?? "#e8f4ff"),
       top,
     };
     for (const k of d.fx) this.fx.push(createFx(k, host));
     this.fxCtx = {
-      t: 0, dt: 0, fly: 0, flying: false, speed: 0, vy: 0, mode: "ground", cast: 0, visible: true, boost: 0, cone: 0, bank: 0,
+      t: 0, dt: 0, fly: 0, flying: false, speed: 0, vy: 0, mode: "ground", cast: 0, visible: true, boost: 0, bank: 0,
     };
     this.update(0, { speed: 0, vy: 0, mode: "ground", onGround: true, pitch: 0, flags: 0, alive: true });
     this.root.updateMatrixWorld(true);
@@ -441,8 +439,6 @@ export class HeroModel {
     const flying = s.alive && s.mode === "fly";
     const boostOn = flying && (s.boost ?? tot > this.flySpeed * 1.25);
     this.boostAmt = damp(this.boostAmt, boostOn ? 1 : 0, boostOn ? 6 : 3, adt);
-    const coneT = boostOn ? smooth(tot, this.flySpeed * 1.3, Math.max(this.flySpeed * 1.4, this.flyBoost * 0.75)) : 0;
-    this.coneAmt = damp(this.coneAmt, coneT, 4, adt);
 
     // 1. target pose
     this.tgt.fill(0);
@@ -533,7 +529,6 @@ export class HeroModel {
     c.cast = this.castEnv;
     c.visible = this.lastVis > 0.02;
     c.boost = this.boostAmt;
-    c.cone = this.coneAmt;
     c.bank = this.bank;
     for (const fx of this.fx) fx.update(c);
   }
@@ -567,6 +562,12 @@ export class HeroModel {
    * tubes, back pack). Heroes without the hardware return the matching hand /
    * shoulder / chest point. Requires an up-to-date `root.updateMatrixWorld()`.
    */
+  /** Hot exhaust sources (world space) for the heat-haze pass. */
+  collectHeat(sink: HeatSink) {
+    if (!this.root.visible) return;
+    for (const f of this.fx) f.heat?.(sink);
+  }
+
   getMountWorld(out: THREE.Vector3, mount: HeroMount): THREE.Vector3 {
     const m = this.mounts[mount];
     return m.bone.localToWorld(out.copy(m.p));

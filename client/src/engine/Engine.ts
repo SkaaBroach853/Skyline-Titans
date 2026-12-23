@@ -6,6 +6,7 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+import { Distortion } from "./Distortion";
 import { Environment } from "../world/Environment";
 import type { Quality } from "../systems/settings";
 
@@ -31,6 +32,8 @@ export class Engine {
   quality: Quality;
   composer!: EffectComposer;
   private bloom: UnrealBloomPass | null = null;
+  /** Refractive shockwaves and heat haze (screen space). */
+  readonly distort = new Distortion();
   private updates: UpdateFn[] = [];
   private lateUpdates: UpdateFn[] = [];
   private raf = 0;
@@ -75,6 +78,8 @@ export class Engine {
     this.composer.setPixelRatio(this.renderer.getPixelRatio());
     this.composer.setSize(this.container.clientWidth, this.container.clientHeight);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.distort.heatEnabled = this.quality !== "low";
+    this.composer.addPass(this.distort.pass);
     this.bloom = null;
     if (p.bloom) {
       const res = new THREE.Vector2(this.container.clientWidth / 2, this.container.clientHeight / 2);
@@ -150,6 +155,7 @@ export class Engine {
     for (const fn of this.updates) fn(dt, this.time);
     this.env?.update(dt, this.camera, this.focus, this.time);
     for (const fn of this.lateUpdates) fn(dt, this.time);
+    this.distort.update(dt, this.time, this.camera, this.container.clientWidth, this.container.clientHeight);
     this.composer.render(dt);
     this.drawCalls = this.renderer.info.render.calls;
     if (dt > 0) this.fps += (1 / dt - this.fps) * 0.05;

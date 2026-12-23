@@ -21,8 +21,6 @@ export interface FxCtx {
   visible: boolean;
   /** 0..1 flight boost (jets lengthen, white-hot cores, shock diamonds). */
   boost: number;
-  /** 0..1 vapor / shock cone (boost at near-supersonic speed). */
-  cone: number;
   /** Current bank angle (radians, + = banking right). */
   bank: number;
 }
@@ -57,14 +55,17 @@ export interface FxHost {
   holder: THREE.Object3D;
   /** Jet nozzles declared by the design. */
   jets: readonly JetMount[];
-  /** Tint of the boost vapor cone. */
-  coneTint: THREE.Color;
   /** Nominal hero height (top of head), for sizing body-wide effects. */
   top: number;
 }
 
+/** Receives one hot-air source: world position, world radius, strength 0..1. */
+export type HeatSink = (x: number, y: number, z: number, r: number, k: number) => void;
+
 export interface Fx {
   update(c: FxCtx): void;
+  /** Hot exhaust for the screen-space heat-haze pass (world space). */
+  heat?(sink: HeatSink): void;
 }
 
 const GEO = new Map<string, THREE.BufferGeometry>();
@@ -220,24 +221,34 @@ function plumeMaterial(color: THREE.Color): THREE.ShaderMaterial {
       varying vec3 vV;
       varying float vI;
       varying float vAx;
+      // cheap 1D value noise for flame turbulence
+      float h1(float x) { return fract(sin(x * 127.1) * 43758.5453); }
+      float n1(float x) { float i = floor(x); float f = fract(x); f = f * f * (3.0 - 2.0 * f); return mix(h1(i), h1(i + 1.0), f); }
       void main() {
         float f = abs(dot(normalize(vN), normalize(vV)));
-        float endOn = smoothstep(0.55, 0.97, vAx);
+        float endOn = smoothstep(0.6, 0.98, vAx);
         float tail = clamp(1.0 - vT, 0.0, 1.0);
-        vec3 hot = vec3(1.0, 0.97, 0.93);
+        vec3 hot = vec3(1.0, 0.96, 0.9);
+        // turbulence: travelling lumps along the flame, never a clean tube
+        float turb = 0.55 + 0.45 * n1(vT * 9.0 - uTime * 34.0 + vI * 7.0);
+        turb *= 0.75 + 0.25 * n1(vT * 23.0 - uTime * 61.0);
         vec3 col;
         float a;
-        float ripple = 0.8 + 0.2 * sin(vT * 38.0 - uTime * 90.0);
         if (vPart < 0.5) {
-          a = pow(f, 2.2) * pow(tail, 1.6) * (0.3 + 0.1 * uBoost) * ripple * (1.0 - 0.8 * endOn);
-          col = mix(uColor, hot, 0.1 + 0.35 * uBoost * tail * tail);
+          // outer flame: hero colour, brightest at the nozzle, soft edges, quick fade
+          float grad = smoothstep(0.0, 0.5, vT);
+          col = mix(mix(hot, uColor * 1.3, 0.35), uColor, grad);
+          a = pow(f, 1.4) * pow(tail, 2.4) * (0.42 + 0.25 * uBoost) * turb * (1.0 - 0.55 * endOn);
         } else if (vPart < 1.5) {
-          a = pow(f, 1.6) * pow(tail, 0.9) * (0.85 + 0.6 * uBoost) * (1.0 - 0.55 * endOn);
-          col = mix(uColor * 1.2 + 0.3, hot * 1.4, 0.45 + 0.55 * uBoost);
+          // white-hot inner core, short
+          float c = clamp(1.0 - vT / 0.55, 0.0, 1.0);
+          col = hot * 1.25;
+          a = pow(f, 1.2) * pow(c, 1.4) * (0.75 + 0.4 * uBoost) * (0.8 + 0.2 * turb) * (1.0 - 0.4 * endOn);
         } else {
-          float flick = 0.75 + 0.25 * sin(uTime * 71.0 + vT * 40.0);
-          a = uBoost * pow(f, 1.1) * flick * (1.6 - 1.1 * vT) * (1.0 - 0.6 * endOn);
-          col = mix(hot * 1.6, uColor * 1.4, clamp(vT * 1.4, 0.0, 1.0));
+          // faint Mach diamonds, only at full boost
+          float flick = 0.7 + 0.3 * n1(uTime * 40.0 + vT * 17.0);
+          col = mix(hot, uColor * 1.3, clamp(vT * 1.6, 0.0, 1.0));
+          a = uBoost * uBoost * pow(f, 1.2) * flick * (0.7 - 0.6 * vT) * (1.0 - 0.6 * endOn);
         }
         gl_FragColor = vec4(col * a * vI * uOpacity, 1.0);
         #include <tonemapping_fragment>
@@ -247,6 +258,65 @@ function plumeMaterial(color: THREE.Color): THREE.ShaderMaterial {
     blending: THREE.AdditiveBlending,
     depthWrite: false,
     side: THREE.DoubleSide,
+  });
+}
+
+function flareMaterial(color: THREE.Color): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: { uColor: { value: color.clone() }, uAmt: { value: 0 }, uBoost: { value: 0 }, uTime: { value: 0 } },
+    vertexShader: /* glsl */ `
+      uniform float uBoost;
+      varying vec2 vQ;
+      varying float vI;
+      varying float vFace;
+      void main() {
+        vec4 c = modelViewMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+        vec3 ax = normalize((modelViewMatrix * instanceMatrix * vec4(0.0, -1.0, 0.0, 0.0)).xyz);
+        vec3 toCam = normalize(-c.xyz);
+        float face = max(0.0, dot(ax, toCam));
+        vFace = face;
+        #ifdef USE_INSTANCING_COLOR
+          vI = instanceColor.r;
+          float sz = instanceColor.g;
+        #else
+          vI = 1.0;
+          float sz = 1.0;
+        #endif
+        // a real nozzle glow is small: ~0.1 m side-on, ~0.35 m looking into the nozzle
+        float s = sz * 0.09 * (1.0 + 1.8 * face * face) * (1.0 + 0.35 * uBoost);
+        // sit just in front of the nozzle so the boot itself does not clip the glow
+        c.xyz += toCam * 0.05 * sz;
+        c.xy += position.xy * s;
+        vQ = position.xy * 2.0;
+        gl_Position = projectionMatrix * c;
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uAmt;
+      uniform float uBoost;
+      uniform float uTime;
+      varying vec2 vQ;
+      varying float vI;
+      varying float vFace;
+      void main() {
+        float r2 = dot(vQ, vQ);
+        if (r2 > 1.0) discard;
+        float core = exp(-r2 * 22.0);
+        float halo = exp(-r2 * 4.5) * 0.38;
+        float wide = exp(-r2 * 1.6) * 0.08;
+        float flick = 0.9 + 0.1 * sin(uTime * 53.0 + vI * 11.0);
+        // horizontal streak when looking into the nozzle
+        float streak = exp(-vQ.y * vQ.y * 220.0) * exp(-abs(vQ.x) * 2.2) * vFace * (0.35 + 0.4 * uBoost);
+        vec3 hot = vec3(1.0, 0.97, 0.92);
+        vec3 col = hot * core * (1.3 + 0.9 * vFace) + uColor * (halo + wide) * (0.6 + 0.6 * vFace) + mix(uColor, hot, 0.5) * streak;
+        float edge = 1.0 - smoothstep(0.75, 1.0, r2);
+        gl_FragColor = vec4(col * uAmt * flick * edge, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
   });
 }
 
@@ -270,6 +340,16 @@ function thrusters(host: FxHost, color: THREE.Color, size: number, mounts: reado
   im.visible = false;
   for (let i = 0; i < n; i++) im.setColorAt(i, _jc.setRGB(mounts[i].hot ?? 1, 0, 0));
   host.holder.add(im);
+  // lens flares: one camera-facing quad per nozzle (one more draw call)
+  const fmat = flareMaterial(color);
+  host.track(fmat, 1);
+  const fl = new THREE.InstancedMesh(cached("flareQuad", () => new THREE.PlaneGeometry(1, 1)), fmat, n);
+  fl.frustumCulled = false;
+  fl.castShadow = false;
+  fl.receiveShadow = false;
+  fl.renderOrder = 3;
+  fl.visible = false;
+  host.holder.add(fl);
   const locals = mounts.map((m) => {
     const r = m.r ?? [0, 0, 0];
     _je.set(r[0], r[1], r[2]);
@@ -278,159 +358,76 @@ function thrusters(host: FxHost, color: THREE.Color, size: number, mounts: reado
   });
   let amt = 0;
   let boost = 0;
+  let vis = false;
   const flick = new Float32Array(n).fill(1);
+  // per nozzle (holder space): position, plume direction, length, intensity
+  const hp = new Float32Array(n * 8);
+  const _h = new THREE.Vector3();
+  const _d = new THREE.Vector3();
   return {
     update(c) {
       amt = damp(amt, c.flying ? 1 : 0, 8, c.dt);
       boost = damp(boost, c.flying ? c.boost : 0, 6, c.dt);
-      const vis = amt > 0.02 && c.visible;
+      vis = amt > 0.02 && c.visible;
       im.visible = vis;
+      fl.visible = vis;
       if (!vis) return;
       const u = mat.uniforms;
       u.uBoost.value = boost;
       u.uTime.value = c.t;
       u.uOpacity.value = mat.opacity;
+      const fu = fmat.uniforms;
+      fu.uAmt.value = amt * fmat.opacity;
+      fu.uBoost.value = boost;
+      fu.uTime.value = c.t;
       for (let i = 0; i < n; i++) {
         const m = mounts[i];
         // smooth random flicker (no per-frame strobing)
-        flick[i] = damp(flick[i], 0.85 + Math.random() * 0.3, 30, c.dt);
-        let len = (0.4 + 1.1 * c.fly) * (1 + 1.15 * boost) * (m.len ?? 1) * flick[i] * size * 0.42;
-        let w = (0.7 + 0.2 * c.fly + 0.25 * boost) * (m.w ?? 1) * size * 0.044;
+        flick[i] = damp(flick[i], 0.82 + Math.random() * 0.36, 30, c.dt);
+        // hovering takes full thrust to hold the weight: the flame never shrinks to nothing
+        let len = (0.62 + 0.38 * c.fly) * (1 + 0.75 * boost) * (m.len ?? 1) * flick[i] * size * 0.42;
+        let w = (0.95 + 0.25 * c.fly + 0.35 * boost) * (m.w ?? 1) * size * 0.05;
         let k = amt;
         if (m.boostOnly) k *= THREE.MathUtils.smoothstep(boost, 0.05, 0.6);
         len *= k;
         w *= k;
         host.boneMatrix(m.bone, _jm).multiply(locals[i]);
+        // flare: unscaled nozzle frame; size + brightness in the instance colour
+        fl.setMatrixAt(i, _jm);
+        fl.setColorAt(i, _jc.setRGB((m.hot ?? 1) * k * flick[i], (m.w ?? 1) * size * (0.75 + 0.25 * c.fly), 0));
+        _h.setFromMatrixPosition(_jm);
+        _d.set(0, -1, 0).transformDirection(_jm);
+        const o = i * 8;
+        hp[o] = _h.x;
+        hp[o + 1] = _h.y;
+        hp[o + 2] = _h.z;
+        hp[o + 3] = _d.x;
+        hp[o + 4] = _d.y;
+        hp[o + 5] = _d.z;
+        hp[o + 6] = len;
+        hp[o + 7] = k * (0.45 + 0.55 * boost) * (m.hot ?? 1);
         _jl.makeScale(Math.max(w, 1e-4), Math.max(len, 1e-4), Math.max(w, 1e-4));
         _jm.multiply(_jl);
         im.setMatrixAt(i, _jm);
       }
       im.instanceMatrix.needsUpdate = true;
+      fl.instanceMatrix.needsUpdate = true;
+      if (fl.instanceColor) fl.instanceColor.needsUpdate = true;
     },
-  };
-}
-
-// ----------------------------------------------------------- vapor / shock cone
-// A Prandtl-Glauert style sheath wrapped around the body axis (pelvis local
-// +Y = towards the head, which is the travel direction in the boost dive) plus
-// a shock collar ring ahead of the head. One draw call, normal alpha blending.
-function coneGeo(): THREE.BufferGeometry {
-  return cached("vaporcone", () => {
-    const top = 1.2;
-    const bot = -1.45;
-    const prof: THREE.Vector2[] = [];
-    for (let i = 0; i <= 14; i++) {
-      const t = i / 14;
-      const y = top + (bot - top) * t;
-      prof.push(new THREE.Vector2(0.06 + 0.7 * Math.pow(t, 0.62), y));
-    }
-    const cone = new THREE.LatheGeometry(prof.reverse(), 28).toNonIndexed();
-    const ring = new THREE.TorusGeometry(0.3, 0.035, 6, 32).toNonIndexed();
-    ring.rotateX(Math.PI / 2);
-    ring.scale(1, 0.4, 1);
-    ring.translate(0, 1.02, 0);
-    const parts: THREE.BufferGeometry[] = [];
-    for (const [g, part] of [[cone, 0], [ring, 1]] as const) {
-      g.deleteAttribute("uv");
-      g.computeVertexNormals();
-      const pos = g.getAttribute("position");
-      const aY = new Float32Array(pos.count);
-      const aP = new Float32Array(pos.count).fill(part);
-      for (let i = 0; i < pos.count; i++) aY[i] = THREE.MathUtils.clamp((top - pos.getY(i)) / (top - bot), 0, 1);
-      g.setAttribute("aY", new THREE.BufferAttribute(aY, 1));
-      g.setAttribute("aPart", new THREE.BufferAttribute(aP, 1));
-      parts.push(g);
-    }
-    const m = mergeGeometries(parts, false);
-    for (const p of parts) p.dispose();
-    if (!m) throw new Error("cone merge failed");
-    return m;
-  });
-}
-
-function vaporMaterial(tint: THREE.Color): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
-    uniforms: { uTint: { value: tint.clone() }, uAmt: { value: 0 }, uTime: { value: 0 } },
-    vertexShader: /* glsl */ `
-      attribute float aY;
-      attribute float aPart;
-      varying float vY;
-      varying float vPart;
-      varying float vAng;
-      varying vec3 vN;
-      varying vec3 vV;
-      varying float vAx;
-      void main() {
-        vY = aY;
-        vPart = aPart;
-        vAng = atan(position.z, position.x);
-        vec4 mv = modelViewMatrix * vec4(position, 1.0);
-        vN = normalize(normalMatrix * normal);
-        vV = normalize(-mv.xyz);
-        // how much we look down the cone axis (from behind/in front): fade the sheath there,
-        // otherwise every grazing fragment stacks into a white veil
-        vAx = abs(dot(normalize((modelViewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz), vV));
-        gl_Position = projectionMatrix * mv;
-      }`,
-    fragmentShader: /* glsl */ `
-      uniform vec3 uTint;
-      uniform float uAmt;
-      uniform float uTime;
-      varying float vY;
-      varying float vPart;
-      varying float vAng;
-      varying vec3 vN;
-      varying vec3 vV;
-      varying float vAx;
-      void main() {
-        float ndv = abs(dot(normalize(vN), normalize(vV)));
-        float side = 1.0 - 0.88 * smoothstep(0.45, 0.85, vAx);
-        float rim = pow(1.0 - ndv, 2.2);
-        // fake refraction: a thin bright caustic band just inside the rim
-        float caustic = smoothstep(0.18, 0.32, 1.0 - ndv) * (1.0 - smoothstep(0.32, 0.6, 1.0 - ndv));
-        float streak = 0.5 + 0.5 * sin(vAng * 11.0 + vY * 9.0 - uTime * 38.0) * sin(vAng * 5.0 + uTime * 17.0);
-        float a;
-        vec3 col;
-        if (vPart < 0.5) {
-          float fade = smoothstep(0.0, 0.1, vY) * pow(1.0 - vY, 1.6);
-          a = (0.015 + 0.34 * rim + 0.16 * caustic) * fade * (0.5 + 0.5 * streak) * side;
-          col = mix(vec3(1.0), uTint, 0.4) * (0.85 + 0.5 * rim + 0.4 * caustic);
-        } else {
-          a = (0.06 + 0.3 * rim) * (0.7 + 0.3 * sin(uTime * 50.0 + vAng * 3.0));
-          col = mix(vec3(1.0), uTint, 0.3) * 1.1;
-        }
-        gl_FragColor = vec4(col, clamp(a * uAmt, 0.0, 0.55));
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-      }`,
-    transparent: true,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-  });
-}
-
-function vapor(host: FxHost): Fx {
-  const mat = vaporMaterial(host.coneTint);
-  host.track(mat, 1);
-  const m = mesh(coneGeo(), mat);
-  m.renderOrder = 4;
-  m.frustumCulled = false;
-  m.visible = false;
-  // pelvis-local, nominal units: scale with the body length
-  const k = host.top / 1.85;
-  m.scale.setScalar(k);
-  host.bone("pelvis").add(m);
-  let amt = 0;
-  return {
-    update(c) {
-      amt = damp(amt, c.flying ? c.cone : 0, 5, c.dt);
-      m.visible = amt > 0.015 && c.visible;
-      if (!m.visible) return;
-      const fo = mat.opacity;
-      mat.uniforms.uAmt.value = amt * fo * (0.85 + 0.15 * Math.sin(c.t * 31));
-      mat.uniforms.uTime.value = c.t;
-      // the sheath breathes and stretches with the shock strength
-      m.scale.set(k * (0.92 + 0.08 * amt + 0.03 * Math.sin(c.t * 47)), k * (0.8 + 0.25 * amt), k * (0.92 + 0.08 * amt));
+    heat(sink) {
+      if (!vis) return;
+      // the hero moved this frame (fast, while boosting): refresh the chain up to the holder
+      host.holder.updateWorldMatrix(true, false);
+      const mw = host.holder.matrixWorld;
+      const sc = host.holder.getWorldScale(_d).x;
+      for (let i = 0; i < n; i++) {
+        const o = i * 8;
+        if (hp[o + 7] < 0.05) continue;
+        // hot air sits a little behind the flame tip
+        const l = hp[o + 6];
+        _h.set(hp[o] + hp[o + 3] * l * 0.9, hp[o + 1] + hp[o + 4] * l * 0.9, hp[o + 2] + hp[o + 5] * l * 0.9).applyMatrix4(mw);
+        sink(_h.x, _h.y, _h.z, Math.max(0.18, l * 0.75) * sc, Math.min(1, hp[o + 7]));
+      }
     },
   };
 }
@@ -693,8 +690,6 @@ export function createFx(kind: FxKind, host: FxHost): Fx {
       return thrusters(host, host.glow, 1, host.jets);
     case "flameJets":
       return thrusters(host, new THREE.Color(1, 0.5, 0.13), 1.25, host.jets);
-    case "vapor":
-      return vapor(host);
     case "sparks":
       return sparks(host);
     case "flameHair":
