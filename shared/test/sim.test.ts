@@ -14,6 +14,10 @@ import {
   stepBody,
   type MoveInput,
   type SimEvent,
+  TRAFFIC,
+  CIV,
+  WORLD,
+  fleetColors,
 } from "../src/index";
 
 const world = getWorld();
@@ -235,4 +239,87 @@ test("team battle: KO limit ends the match and the winning team is paid", () => 
   assert.ok(ev.some((e) => e.t === "matchEnd"));
   assert.equal(m.getResult()!.winner, a.team === 0 ? "ALPHA" : "BRAVO");
   assert.ok(a.earned >= before + CREDITS.WIN * 0.99);
+});
+
+test("traffic: AI cars drive the streets in their lane without piling up", () => {
+  const m = new Match({ mode: "freeroam", difficulty: "medium", seed: 21 }, world);
+  const traffic = m.vehicles.filter((v) => v.traffic);
+  assert.equal(traffic.length, TRAFFIC.COUNT);
+  assert.equal(m.vehicles.length, fleetColors().length, "client fleet colours cover every car");
+  const start = traffic.map((v) => ({ x: v.body.x, z: v.body.z }));
+  let crashes = 0;
+  for (let i = 0; i < 30 * 60; i++) {
+    m.update(1 / 30);
+    for (const e of m.drainEvents()) if (e.t === "car" && e.what === "crash") crashes++;
+  }
+  const moved = traffic.filter((v, k) => Math.hypot(v.body.x - start[k].x, v.body.z - start[k].z) > 60).length;
+  assert.ok(moved >= TRAFFIC.COUNT - 2, `moved ${moved}/${TRAFFIC.COUNT}`);
+  assert.ok(crashes <= 4, `crashes ${crashes}`);
+  // still on the road (close to a street centre line on one axis)
+  const s = getCity().streets;
+  for (const v of traffic) {
+    if (!v.ai) continue;
+    const off = Math.min(...s.map((q) => Math.min(Math.abs(v.body.x - q), Math.abs(v.body.z - q))));
+    assert.ok(off < WORLD.STREET / 2 + 1, `car ${v.id} off road by ${off.toFixed(1)}`);
+  }
+});
+
+test("traffic: a hero can hijack a moving traffic car", () => {
+  const m = new Match({ mode: "freeroam", difficulty: "medium", seed: 22 }, world);
+  const v = m.vehicles.find((c) => c.traffic)!;
+  const p = m.addHero("p1", "Pat", "aegis");
+  p.x = p.body.x = v.body.x + 1;
+  p.y = p.body.y = v.body.y;
+  p.z = p.body.z = v.body.z;
+  assert.equal(m.enterVehicle("p1"), v.id);
+  assert.equal(v.ai, null);
+  assert.equal(v.driver, "p1");
+});
+
+test("pedestrians: walk the sidewalks, flee danger, die, and come back", () => {
+  const m = new Match({ mode: "freeroam", difficulty: "medium", seed: 23 }, world);
+  assert.equal(m.civs.length, CIV.COUNT);
+  const c0 = m.civs.map((c) => ({ x: c.x, z: c.z }));
+  for (let i = 0; i < 30 * 10; i++) m.update(1 / 30);
+  m.drainEvents();
+  const walked = m.civs.filter((c, k) => Math.hypot(c.x - c0[k].x, c.z - c0[k].z) > 3).length;
+  assert.ok(walked > CIV.COUNT * 0.6, `walked ${walked}`);
+  for (const c of m.civs) assert.equal(world.overlap(c.x, c.y + 0.3, c.z, 0.3, 1.2), null, `civ ${c.id} inside a wall`);
+  // a hero kills one: an event, the body is thrown, and people nearby run
+  const p = m.addHero("p1", "Pat", "aegis");
+  const v = m.civs[5];
+  p.x = p.body.x = v.x + 4;
+  p.z = p.body.z = v.z;
+  m.damage("#c5", 100, "p1", v.x, v.y + 1, v.z, false);
+  const ev = m.drainEvents();
+  assert.ok(ev.some((e) => e.t === "civ" && e.id === 5 && e.by === "p1"), "civ death event");
+  assert.ok(ev.some((e) => e.t === "hit" && e.target === "#c5"), "hit event for damage numbers");
+  assert.equal(m.civs[5].st, 2);
+  assert.ok(m.civs[5].vx < 0, "thrown away from the attacker");
+  const near = m.civs.filter((c) => c.id !== 5 && Math.hypot(c.x - v.x, c.z - v.z) < 20);
+  for (const c of near) assert.equal(c.st, 1, "bystanders run");
+  // the body stays, then is replaced (nobody but the hero is around... move them away)
+  p.x = p.body.x = 1400;
+  p.z = p.body.z = 1400;
+  for (let i = 0; i < 30 * (CIV.RESPAWN + 2); i++) m.update(1 / 30);
+  const st5: number = m.civs[5].st;
+  assert.ok(st5 === 0 || st5 === 4 || st5 === 1, `respawned (st ${st5})`);
+  assert.equal(m.civs[5].hp, CIV.HP);
+});
+
+test("pedestrians: blasts and speeding cars hurt them", () => {
+  const m = new Match({ mode: "freeroam", difficulty: "medium", seed: 24 }, world);
+  m.addHero("p1", "Pat", "goliath");
+  const c = m.civs[0];
+  // a car ploughing through at speed
+  const car = m.vehicles[0];
+  car.body.x = c.x + 2.5;
+  car.body.z = c.z;
+  car.body.y = c.y;
+  car.body.yaw = Math.PI / 2; // facing -X, towards the pedestrian
+  car.body.vx = -20;
+  car.body.vz = 0;
+  car.awake = true;
+  m.update(1 / 30);
+  assert.equal(m.civs[0].st, 2, "run over");
 });

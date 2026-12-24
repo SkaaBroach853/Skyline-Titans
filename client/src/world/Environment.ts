@@ -17,6 +17,7 @@ import { Fx, FX_SPRAY } from "./fx";
 import { SpaceScenery } from "./space";
 import { Destruction } from "./damage";
 import { buildBridgeCables, buildGlows, buildLamps, buildTrees, collectRoofGlows, type GlowInstance } from "./props";
+import { Landmarks, buildRoads, buildWilds } from "./outer";
 
 export type Quality = "low" | "medium" | "high";
 
@@ -56,6 +57,8 @@ function styleCode(b: Box, apex: { x: number; z: number }): number {
       return 11;
     case "station":
       return 12 + Math.max(0, Math.min(3, b.style));
+    case "solid":
+      return 0; // invisible collider: the landmark draws itself (outer.ts)
     default: {
       const nearApex = Math.abs((b.minX + b.maxX) / 2 - apex.x) < 1 && Math.abs((b.minZ + b.maxZ) / 2 - apex.z) < 1;
       if (nearApex || b.style === 6) return 6;
@@ -90,6 +93,7 @@ export class Environment {
   private readonly space: SpaceScenery;
   private readonly destruction: Destruction;
   private readonly glows: THREE.InstancedMesh;
+  private readonly landmarks: Landmarks;
   private readonly glowBase: Float32Array;
   private readonly glowsByRoot = new Map<number, number[]>();
   private readonly quality: Quality;
@@ -169,6 +173,8 @@ export class Environment {
     this.root.add(this.buildTerrain(spacing));
     this.root.add(buildWater(this.atmo, spacing, quality, SUN_COLOR));
     this.root.add(buildFarLand(this.atmo, quality));
+    this.root.add(buildRoads(this.atmo, spacing));
+    for (const o of buildWilds(quality, this.atmo)) this.root.add(o);
     const boxes = this.buildBoxes(city, envMap);
     this.root.add(boxes);
 
@@ -178,6 +184,8 @@ export class Environment {
     for (const o of buildLamps(city, quality, glows, this.atmo)) this.root.add(o);
     for (const o of buildBridgeCables(city, city.boxes, this.atmo)) this.root.add(o);
     collectRoofGlows(city, glows);
+    this.landmarks = new Landmarks(this.atmo, quality, glows);
+    for (const o of this.landmarks.objects) this.root.add(o);
     // Apex beacon at the top of the spire.
     glows.push({ x: city.apex.x, y: 296 + 24.6, z: city.apex.z, sx: 1.1, sy: 1.1, sz: 1.1, ry: 0, color: lin(5, 0.15, 0.06) });
     this.glows = buildGlows(glows, this.time, this.atmo);
@@ -246,6 +254,7 @@ export class Environment {
     if (this.shadowsOn) this.placeSun(focus, h);
     this.space.update(time);
     this.destruction.update(dt, time, camera.position);
+    this.landmarks.update(dt, time, camera.position, this.fx);
     this.fx.flush();
   }
 
@@ -255,8 +264,8 @@ export class Environment {
     const depth = WORLD.WATER_Y - terrainHeight(x, z);
     if (depth < -0.3) return;
     const s = Math.min(3, Math.max(0.05, strength));
-    this.fx.ripple(x, WORLD.WATER_Y, z, swellAmp(x, depth), s);
-    if (s > 0.6) this.fx.ripple(x + 0.3, WORLD.WATER_Y, z - 0.2, swellAmp(x, depth), s * 0.55);
+    this.fx.ripple(x, WORLD.WATER_Y, z, swellAmp(x, depth, z), s);
+    if (s > 0.6) this.fx.ripple(x + 0.3, WORLD.WATER_Y, z - 0.2, swellAmp(x, depth, z), s * 0.55);
     const n = Math.round((3 + s * 7) * (this.quality === "low" ? 0.5 : 1));
     for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2;
@@ -512,6 +521,13 @@ export class Environment {
       data[i * 4 + 1] = seed;
     };
     boxes.forEach((b, i) => {
+      if (b.kind === "solid") {
+        // Landmark colliders are drawn by outer.ts: collapse the instance.
+        m.makeScale(0, 0, 0);
+        mesh.setMatrixAt(i, m);
+        data[i * 4] = 0;
+        return;
+      }
       // Setbacks share their base building's seed-derived look via style; the
       // seed only varies window lighting and tints.
       set(i, b, styleCode(b, city.apex), ((b.id * 0.6180339887) % 1) * 97.0 + 1.0);

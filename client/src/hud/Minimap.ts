@@ -1,6 +1,7 @@
 // Rotating minimap: a pre-rendered city plan (streets, buildings by height,
-// water, park, hills) with live markers for heroes, machines and the boss.
-import { WORLD, getCity, groundHeight, isWater } from "@st/shared";
+// water, park, hills, the outer regions, highways and landmarks) with live markers for heroes, machines and the boss.
+import { LIGHTHOUSE, OBSERVATORY, FALLS, ROAD_HALF, WORLD, getCity, getRoads, groundHeight, turbineSites } from "@st/shared";
+import { outerMapColor } from "../world/outer";
 
 const PX_PER_M = 0.5;
 
@@ -12,24 +13,35 @@ function baseMap(): HTMLCanvasElement {
   c.width = c.height = size;
   const g = c.getContext("2d")!;
   const toPx = (v: number) => (v + WORLD.HALF) * PX_PER_M;
-  // Terrain
-  const step = 4;
-  for (let py = 0; py < size; py += step) {
-    for (let px = 0; px < size; px += step) {
+  // Terrain: fine over the city, coarser (and shaded by height) outside.
+  for (let py = 0; py < size; ) {
+    const zc = py / PX_PER_M - WORLD.HALF;
+    const rowStep = Math.abs(zc) < WORLD.CITY + 40 ? 4 : 6;
+    for (let px = 0; px < size; ) {
       const x = px / PX_PER_M - WORLD.HALF;
-      const z = py / PX_PER_M - WORLD.HALF;
+      const z = zc;
+      const inCity = Math.abs(x) <= WORLD.CITY && Math.abs(z) <= WORLD.CITY;
+      const step = inCity || Math.abs(x) < WORLD.CITY + 40 ? Math.min(rowStep, 4) : rowStep;
+      const h = groundHeight(x, z);
       let col: string;
-      if (isWater(x, z)) col = "#123a5a";
-      else {
-        const h = groundHeight(x, z);
-        if (Math.abs(x) <= WORLD.CITY && Math.abs(z) <= WORLD.CITY) col = "#2a3240";
-        else if (h > 30) col = "#4a5a3a";
-        else if (h > 8) col = "#3d5233";
-        else col = "#34482e";
-      }
+      if (h < WORLD.WATER_Y - 0.2) col = h < -4 ? "#0f3352" : "#164a6c";
+      else if (inCity) col = "#2a3240";
+      else if (Math.max(Math.abs(x), Math.abs(z)) < 700) col = h > 30 ? "#4a5a3a" : h > 8 ? "#3d5233" : "#34482e";
+      else col = outerMapColor(h, x, z);
       g.fillStyle = col;
-      g.fillRect(px, py, step, step);
+      g.fillRect(px, py, step, rowStep);
+      px += step;
     }
+    py += rowStep;
+  }
+  // Highways beyond the city.
+  g.strokeStyle = "#6b6f78";
+  g.lineWidth = Math.max(2, ROAD_HALF * 2 * PX_PER_M);
+  g.lineJoin = g.lineCap = "round";
+  for (const r of getRoads()) {
+    g.beginPath();
+    r.samples.forEach((p, i) => (i ? g.lineTo(toPx(p.x), toPx(p.z)) : g.moveTo(toPx(p.x), toPx(p.z))));
+    g.stroke();
   }
   const city = getCity();
   // Park
@@ -48,7 +60,7 @@ function baseMap(): HTMLCanvasElement {
   }
   // Buildings, brighter when taller
   // (The orbital station floats high above the park; it is not drawn on the city map.)
-  const boxes = city.boxes.filter((b) => b.kind !== "station").sort((a, b) => a.maxY - b.maxY);
+  const boxes = city.boxes.filter((b) => b.kind !== "station" && b.kind !== "solid").sort((a, b) => a.maxY - b.maxY);
   for (const b of boxes) {
     const t = Math.min(1, b.maxY / 200);
     const l = Math.round(70 + t * 120);
@@ -60,6 +72,20 @@ function baseMap(): HTMLCanvasElement {
   g.beginPath();
   g.arc(toPx(city.apex.x), toPx(city.apex.z), 3, 0, Math.PI * 2);
   g.fill();
+  // Outer landmarks.
+  const dot = (x: number, z: number, r: number, fill: string) => {
+    g.fillStyle = fill;
+    g.strokeStyle = "rgba(0,0,0,0.6)";
+    g.lineWidth = 1.5;
+    g.beginPath();
+    g.arc(toPx(x), toPx(z), r, 0, Math.PI * 2);
+    g.fill();
+    g.stroke();
+  };
+  dot(LIGHTHOUSE.x, LIGHTHOUSE.z, 3.5, "#ff6a4a");
+  dot(OBSERVATORY.x, OBSERVATORY.z, 3.5, "#e8eef5");
+  dot(FALLS.x, FALLS.lipZ, 3.5, "#9fe0ff");
+  for (const t of turbineSites()) dot(t.x, t.z, 2, "#dfe3e8");
   base = c;
   return c;
 }

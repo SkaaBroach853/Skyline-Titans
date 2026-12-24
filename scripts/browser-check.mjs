@@ -188,6 +188,17 @@ try {
   const pos0 = await A.evaluate(() => window.__st.pos());
   if (pos0.mode === "fly") await A.keyboard.press("KeyF");
   await sleep(2500);
+  {
+    // city life: pedestrians on the sidewalks and traffic on the streets
+    const c = await A.evaluate(() => window.__st.city());
+    report.pedestrians = c.civs;
+    report.pedestriansAlive = c.alive;
+    report.trafficMoving = c.moving;
+    report.nearestPedestrian = c.near ? Math.round(c.near.d) : null;
+    if (c.near) await A.evaluate(([x, z]) => window.__st.face(x, z), [c.near.x, c.near.z]);
+    await sleep(400);
+    await shot(A, "10a-street-life");
+  }
   await A.keyboard.down("KeyW");
   let car = null;
   const t0 = Date.now();

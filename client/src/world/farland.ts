@@ -5,7 +5,7 @@
 // aerial perspective and, seen from above, a broken cloud deck far from the city.
 import * as THREE from "three";
 import { WORLD } from "@st/shared";
-import { GLSL_ATMO, GLSL_COMMON, GLSL_NATURAL, type AtmoUniforms } from "./shaders";
+import { CURVE_START, GLSL_ATMO, GLSL_COMMON, GLSL_NATURAL, type AtmoUniforms } from "./shaders";
 import { buildFarLandGeometry } from "./terrain";
 import type { Quality } from "./Environment";
 
@@ -25,7 +25,7 @@ export function buildFarLand(atmo: AtmoUniforms, quality: Quality): THREE.Mesh {
       varying vec3 vN;
       varying float vH;
       #define ST_PLANET_R 100000.0
-      #define ST_CURVE0 1850.0
+      #define ST_CURVE0 ${CURVE_START.toFixed(1)}
       void main() {
         vec3 p = position;
         float r = length(p.xz);
@@ -53,7 +53,7 @@ export function buildFarLand(atmo: AtmoUniforms, quality: Quality): THREE.Mesh {
         return mix(vec3(0.36, 0.3, 0.23), vec3(0.55, 0.64, 0.85), 0.5 + 0.5 * n.y) * 0.54;
       }
       float stCloud(vec2 q) {
-        float m = smoothstep(2800.0, 4800.0, length(q));
+        float m = smoothstep(3800.0, 5800.0, length(q));
         return smoothstep(0.5, 0.74, stFbm(q * 0.00042 + vec2(uTime * 0.0012, 0.0))) * m;
       }
       void main() {
@@ -96,7 +96,7 @@ export function buildFarLand(atmo: AtmoUniforms, quality: Quality): THREE.Mesh {
           vec3 N = normalize(vN);
           float slope = 1.0 - N.y;
           float rgh;
-          float far = smoothstep(2600.0, 5000.0, length(p));
+          float far = smoothstep(3700.0, 6100.0, length(p));
           vec3 alb = far < 0.999 ? stNatural(vec3(p.x, vH, p.y), N, 0.0, rgh) : vec3(0.0);
           float n1 = stFbm3(p * 0.0011);
           vec3 forest = vec3(0.03, 0.055, 0.022);

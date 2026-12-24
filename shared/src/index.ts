@@ -10,3 +10,5 @@ export * from "./sim/Match";
 export * from "./protocol";
 export * from "./world/structures";
 export * from "./sim/vehicles";
+export * from "./sim/traffic";
+export * from "./sim/civilians";

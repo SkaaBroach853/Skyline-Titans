@@ -11,6 +11,8 @@ import { getCity, padAt } from "../world/city";
 import { allStructures, collapseBoxes, restoreBoxes, structureBounds, structureInfo, structureOf } from "../world/structures";
 import { VEHICLE, forwardSpeed, knockVehicle, newVehicleBody, parkingSpots, stepVehicle, uprightVehicle, NO_DRIVE, type VehicleBody } from "./vehicles";
 import type { CollisionWorld } from "../world/collision";
+import { TRAFFIC, trafficColor, trafficDrive, trafficSpawn, type TrafficAI } from "./traffic";
+import { CIV, newCiv, scare, shove, stepCiv, type Civ } from "./civilians";
 import {
   applyBlink,
   applyDash,
@@ -90,7 +92,44 @@ export interface SimVehicle extends VehicleView {
   lastBy: string;
   lastByT: number;
   ramLog: Map<string, number>;
+  /** Traffic car: driven by the city AI while `ai` is set. */
+  traffic: boolean;
+  ai: TrafficAI | null;
+  /** Seconds a traffic car has been without its AI (abandoned, knocked over). */
+  idleT: number;
 }
+
+/**
+ * Two cars overlap: each is a capsule along its heading (about 4.6 x 2 m),
+ * so cars passing side by side in neighbouring lanes do not count as a crash.
+ */
+function carsTouch(a: VehicleBody, b: VehicleBody) {
+  const dx = b.x - a.x;
+  const dz = b.z - a.z;
+  if (dx * dx + dz * dz > 30) return false;
+  const half = 1.3;
+  const R = 2.0;
+  const ax = -Math.sin(a.yaw) * half;
+  const az = -Math.cos(a.yaw) * half;
+  const bx = -Math.sin(b.yaw) * half;
+  const bz = -Math.cos(b.yaw) * half;
+  // closest points of segments [a - A, a + A] and [b - B, b + B] (sampled: cheap and plenty here)
+  let best = Infinity;
+  for (let i = -2; i <= 2; i++) {
+    const px = a.x + (ax * i) / 2;
+    const pz = a.z + (az * i) / 2;
+    for (let j = -2; j <= 2; j++) {
+      const qx = b.x + (bx * j) / 2 - px;
+      const qz = b.z + (bz * j) / 2 - pz;
+      best = Math.min(best, qx * qx + qz * qz);
+    }
+  }
+  return best < R * R;
+}
+
+/** Target ids for things that are not heroes or machines. */
+const CAR_ID = "#v";
+const CIV_ID = "#c";
 
 interface StructureState {
   dmg: number;
@@ -190,6 +229,9 @@ export class Match {
   private events: SimEvent[] = [];
   /** Every car in the city (index = car id). */
   readonly vehicles: SimVehicle[] = [];
+  /** City pedestrians (index = id). */
+  readonly civs: Civ[] = [];
+  private cityRng: Rng;
   /** Damaged / collapsed structures by root box id. */
   readonly structures = new Map<number, StructureState>();
   private nextProj = 1;
@@ -256,8 +298,46 @@ export class Match {
         lastBy: "",
         lastByT: 0,
         ramLog: new Map(),
+        traffic: false,
+        ai: null,
+        idleT: 0,
       });
     }
+    // Traffic: extra cars that drive the streets (ids after the parked ones).
+    this.cityRng = new Rng((settings.seed ^ 0x5eed1) >>> 0);
+    for (let k = 0; k < TRAFFIC.COUNT; k++) {
+      const sp = trafficSpawn(this.cityRng);
+      const id = this.vehicles.length;
+      const y = this.world.ground(sp.x, sp.z);
+      this.vehicles.push({
+        id,
+        x: sp.x,
+        y,
+        z: sp.z,
+        yaw: sp.yaw,
+        pitch: 0,
+        roll: 0,
+        speed: 0,
+        steer: 0,
+        hp: VEHICLE.HP,
+        driver: "",
+        wrecked: false,
+        flipped: false,
+        body: newVehicleBody(sp.x, y, sp.z, sp.yaw),
+        home: { x: sp.x, y, z: sp.z, yaw: sp.yaw },
+        color: trafficColor(k),
+        awake: true,
+        restT: 0,
+        wreckT: 0,
+        lastBy: "",
+        lastByT: 0,
+        ramLog: new Map(),
+        traffic: true,
+        ai: sp.ai,
+        idleT: 0,
+      });
+    }
+    for (let k = 0; k < CIV.COUNT; k++) this.civs.push(newCiv(k, this.cityRng, this.world));
   }
 
   // -------------------------------------------------------------------------
@@ -552,6 +632,8 @@ export class Match {
     const aimY = oy + dir.y * aimDist;
     const aimZ = oz + dir.z * aimDist;
     this.emit({ t: "cast", id, hero: p.hero, slot, x: ox, y: oy, z: oz, tx: aimX, ty: aimY, tz: aimZ });
+    // superpowers going off in the street: bystanders run
+    if (p.y < 40) scare(this.civs, p.x, p.z, 26, this.cityRng);
     const key = `${p.hero}:${slot}`;
     const dmgMul = this.damageMul(p);
 
@@ -758,8 +840,12 @@ export class Match {
       for (const v of this.vehicles) {
         if (v.wrecked) continue;
         if (v.driver && (v.driver === by || !this.hostile(by, v.driver))) continue;
-        fn(`v${v.id}`, { x: v.body.x, y: v.body.y, z: v.body.z, r: 1.9, h: 1.6, hero: null });
+        fn(CAR_ID + v.id, { x: v.body.x, y: v.body.y, z: v.body.z, r: 1.9, h: 1.6, hero: null });
       }
+    }
+    for (const c of this.civs) {
+      if (c.st >= 2) continue;
+      fn(CIV_ID + c.id, { x: c.x, y: c.y, z: c.z, r: CIV.RADIUS + 0.15, h: CIV.HEIGHT, hero: null });
     }
     for (const o of this.heroes.values()) {
       if (!o.alive || o.vehicle >= 0 || !this.hostile(by, o.id)) continue;
@@ -794,8 +880,10 @@ export class Match {
     const attacker = this.heroes.get(by);
     const am = this.machines.get(by);
     if (am) amount *= am.dmgMul;
-    if (targetId.charCodeAt(0) === 118 /* v */) {
-      this.damageVehicle(Number(targetId.slice(1)), amount, by);
+    if (targetId.charCodeAt(0) === 35 /* # */) {
+      const idx = Number(targetId.slice(2));
+      if (targetId.startsWith(CAR_ID)) this.damageVehicle(idx, amount, by);
+      else this.damageCiv(idx, amount, by, x, y, z);
       return;
     }
     const p = this.heroes.get(targetId);
@@ -836,8 +924,13 @@ export class Match {
 
   private knock(targetId: string, x: number, y: number, z: number) {
     if (x === 0 && y === 0 && z === 0) return;
-    if (targetId.charCodeAt(0) === 118 /* v */) {
-      this.knockCar(this.vehicles[Number(targetId.slice(1))], x * 1.8, y * 1.8 + 2, z * 1.8, "");
+    if (targetId.charCodeAt(0) === 35 /* # */) {
+      const idx = Number(targetId.slice(2));
+      if (targetId.startsWith(CAR_ID)) this.knockCar(this.vehicles[idx], x * 1.8, y * 1.8 + 2, z * 1.8, "");
+      else {
+        const c = this.civs[idx];
+        if (c && c.st < 3) shove(c, x * 0.9, y * 0.9 + 1.5, z * 0.9);
+      }
       return;
     }
     const p = this.heroes.get(targetId);
@@ -890,6 +983,7 @@ export class Match {
 
   private areaBlast(owner: string, key: string, x: number, y: number, z: number, radius: number, damage: number, knock: number, knockUp: number, status?: StatusApply) {
     this.emit({ t: "explode", key, x, y, z, r: radius });
+    scare(this.civs, x, z, radius * 3 + 20, this.cityRng);
     this.blastStructures(x, y, z, radius, damage, owner);
     this.forTargets(owner, (tid, t) => {
       const cx = t.x - x;
@@ -1178,6 +1272,7 @@ export class Match {
     this.updateAreas(dt);
     for (const mc of [...this.machines.values()]) this.updateMachine(mc, dt);
     this.updateVehicles(dt);
+    this.updateCivs(dt);
     this.updateStructures(dt);
     this.updateMode(dt);
 
@@ -1984,6 +2079,7 @@ export class Match {
     if (!best) return -1;
     const v = best;
     if (v.body.flipped) uprightVehicle(v.body);
+    v.ai = null;
     v.driver = p.id;
     v.awake = false;
     p.vehicle = v.id;
@@ -2075,6 +2171,8 @@ export class Match {
     knockVehicle(v.body, ix, iy, iz, spin);
     v.awake = true;
     v.restT = 0;
+    // a real hit makes the driver lose it (small nudges do not)
+    if (len3(ix, iy, iz) > 4) v.ai = null;
   }
 
   private wreckVehicle(v: SimVehicle, by: string) {
@@ -2108,18 +2206,26 @@ export class Match {
           stepVehicle(b, NO_DRIVE, this.world, dt);
         }
       } else if (v.awake) {
-        const st = stepVehicle(b, NO_DRIVE, this.world, dt);
+        const input = v.ai && !v.wrecked ? this.driveTraffic(v, v.ai, dt) : NO_DRIVE;
+        const st = stepVehicle(b, input, this.world, dt);
         const impact = Math.max(st.crash, st.landed - 12);
         if (impact > 10 && !v.wrecked) {
           this.damageVehicle(v.id, impact * 2.2, v.lastBy);
           this.emit({ t: "car", car: v.id, what: "crash", id: "", x: b.x, y: b.y + 0.6, z: b.z, amount: Math.round(impact) });
+          scare(this.civs, b.x, b.z, 22, this.cityRng);
+          v.ai = null;
         }
         if (b.inWater && !v.wrecked) this.damageVehicle(v.id, 25 * dt, v.lastBy);
         const moving = Math.hypot(b.vx, b.vy, b.vz) > 0.25 || !b.onGround;
         v.restT = moving ? 0 : v.restT + dt;
         if (b.flipped && !v.wrecked && v.restT > 5) uprightVehicle(b);
-        else if (v.restT > 1.5 && !b.flipped) v.awake = false;
+        else if (v.restT > 1.5 && !b.flipped && !v.ai) v.awake = false;
       }
+      // Abandoned / knocked-out traffic goes back on the road once nobody is watching.
+      if (v.traffic && !v.driver && !v.wrecked && (!v.ai || v.ai.stuckT > 12)) {
+        v.idleT += dt;
+        if (v.idleT > TRAFFIC.RECYCLE && !this.heroNear(b.x, b.z, 90)) this.respawnVehicle(v);
+      } else v.idleT = 0;
       // Fast cars hurt whatever they plough into.
       const sp = Math.hypot(b.vx, b.vz);
       if (sp > VEHICLE.RAM_SPEED && (v.driver || v.awake)) this.ram(v, sp);
@@ -2156,6 +2262,12 @@ export class Match {
       this.knock(o.id, hx * sp * 0.7, 7 + sp * 0.12, hz * sp * 0.7);
       this.emit({ t: "car", car: v.id, what: "ram", id: o.id, x: o.x, y: o.y + 1, z: o.z, amount: Math.round(dmg) });
     }
+    for (const c of this.civs) {
+      if (c.st >= 2 || Math.abs(c.y - b.y) > 2.5 || Math.hypot(c.x - b.x, c.z - b.z) > VEHICLE.RADIUS + CIV.RADIUS + 0.3) continue;
+      if (!hitOnce(CIV_ID + c.id)) continue;
+      this.damageCiv(c.id, dmg * 2, by, c.x, c.y + 1, c.z);
+      shove(c, hx * sp * 0.8, 4 + sp * 0.15, hz * sp * 0.8);
+    }
     for (const m of [...this.machines.values()]) {
       if (m.hp <= 0 || (by && !this.hostile(by, m.id))) continue;
       if (Math.abs(m.y - b.y) > 3 || Math.hypot(m.x - b.x, m.z - b.z) > VEHICLE.RADIUS + m.cfg.radius + 0.2) continue;
@@ -2166,8 +2278,8 @@ export class Match {
     for (const o of this.vehicles) {
       if (o === v || o.driver === by && by) continue;
       const ob = o.body;
-      if (Math.abs(ob.y - b.y) > 2 || Math.hypot(ob.x - b.x, ob.z - b.z) > VEHICLE.RADIUS * 2) continue;
-      if (!hitOnce(`v${o.id}`)) continue;
+      if (Math.abs(ob.y - b.y) > 2 || !carsTouch(b, ob)) continue;
+      if (!hitOnce(CAR_ID + o.id)) continue;
       this.knockCar(o, b.vx * 0.9, 3 + sp * 0.08, b.vz * 0.9, by);
       this.damageVehicle(o.id, dmg * 0.7, by);
       if (!v.driver || this.heroes.get(v.driver)?.bot) {
@@ -2180,6 +2292,14 @@ export class Match {
   }
 
   private respawnVehicle(v: SimVehicle) {
+    if (v.traffic) {
+      let sp = trafficSpawn(this.cityRng);
+      for (let k = 0; k < 20 && this.heroNear(sp.x, sp.z, 90); k++) sp = trafficSpawn(this.cityRng);
+      const y = this.world.ground(sp.x, sp.z);
+      v.home = { x: sp.x, y, z: sp.z, yaw: sp.yaw };
+      v.ai = sp.ai;
+      v.idleT = 0;
+    }
     const h = v.home;
     for (const o of this.heroes.values()) if (o.alive && Math.hypot(o.x - h.x, o.z - h.z) < 5) return;
     for (const o of this.vehicles) if (o !== v && Math.hypot(o.body.x - h.x, o.body.z - h.z) < 4) return;
@@ -2190,7 +2310,87 @@ export class Match {
     v.driver = "";
     v.restT = 0;
     v.lastBy = "";
+    if (v.traffic) v.awake = true;
     this.emit({ t: "car", car: v.id, what: "respawn", id: "", x: h.x, y: h.y, z: h.z, amount: 0 });
+  }
+
+  private heroNear(x: number, z: number, r: number) {
+    for (const o of this.heroes.values()) if (!o.bot && Math.hypot(o.x - x, o.z - z) < r) return true;
+    return false;
+  }
+
+  /** The traffic AI's view of the road ahead: distance to the nearest blocker in its lane. */
+  private driveTraffic(v: SimVehicle, ai: TrafficAI, dt: number) {
+    const b = v.body;
+    return trafficDrive(ai, b, this.cityRng, dt, (fx, fz, reach, shift, out) => {
+      let gap = Infinity;
+      let gapSide = 0;
+      // r: how far ahead the thing reaches towards us; w: its half width
+      const test = (x: number, z: number, r: number, w: number) => {
+        const dx = x - b.x;
+        const dz = z - b.z;
+        if (Math.abs(dx) > reach + 3 || Math.abs(dz) > reach + 3) return;
+        const along = dx * fx + dz * fz;
+        if (along <= 0 || along > reach + r) return;
+        // sideways position (positive = right of us); while pulling out, the
+        // shifted path must be clear too (oncoming traffic)
+        const side = -dx * fz + dz * fx;
+        const lat = shift !== 0 ? Math.min(Math.abs(side), Math.abs(side + shift)) : Math.abs(side);
+        if (lat < 1.05 + w && along - r < gap) {
+          gap = along - r;
+          gapSide = side;
+        }
+      };
+      for (const o of this.vehicles) {
+        if (o === v || o.wrecked) continue;
+        const ob = o.body;
+        if (Math.abs(ob.x - b.x) > reach + 5 || Math.abs(ob.z - b.z) > reach + 5) continue;
+        // a car is long: check its nose and tail as well as its middle
+        const ox = -Math.sin(ob.yaw) * 1.4;
+        const oz = -Math.cos(ob.yaw) * 1.4;
+        test(ob.x, ob.z, 1.05, 1.05);
+        test(ob.x + ox, ob.z + oz, 1.05, 1.05);
+        test(ob.x - ox, ob.z - oz, 1.05, 1.05);
+      }
+      for (const o of this.heroes.values()) if (o.alive && o.vehicle < 0 && o.y - b.y < 3) test(o.x, o.z, o.cfg.radius, o.cfg.radius + 0.4);
+      for (const c of this.civs) if (c.st < 2) test(c.x, c.z, 0.4, 0.7);
+      for (const m of this.machines.values()) if (m.y - b.y < 4) test(m.x, m.z, m.cfg.radius, m.cfg.radius);
+      out.gap = gap;
+      out.side = gapSide;
+    });
+  }
+
+  private damageCiv(idx: number, amount: number, by: string, x: number, y: number, z: number) {
+    const c = this.civs[idx];
+    if (!c || c.st >= 2) return;
+    c.hp -= amount;
+    if (by) this.emit({ t: "hit", target: CIV_ID + idx, by, dmg: Math.max(1, Math.round(Math.min(amount, c.hp + amount))), x, y, z });
+    if (c.hp > 0) {
+      scare(this.civs, x, z, 4, this.cityRng);
+      return;
+    }
+    c.st = 2;
+    c.t = 0;
+    c.fear = 0;
+    // knocked off their feet, away from whoever did it
+    const a = this.heroes.get(by) ?? this.machines.get(by);
+    if (a) {
+      const dx = c.x - a.x;
+      const dz = c.z - a.z;
+      const d = Math.hypot(dx, dz) || 1;
+      shove(c, (dx / d) * 3, 2.5, (dz / d) * 3);
+      c.yaw = Math.atan2(dx, dz);
+    } else shove(c, 0, 1.5, 0);
+    this.emit({ t: "civ", id: idx, what: "die", by, x: c.x, y: c.y + 1, z: c.z });
+    scare(this.civs, c.x, c.z, 28, this.cityRng);
+  }
+
+  private updateCivs(dt: number) {
+    for (let i = 0; i < this.civs.length; i++) {
+      if (stepCiv(this.civs[i], this.world, this.cityRng, dt) === "respawn") {
+        this.civs[i] = newCiv(i, this.cityRng, this.world, (x, z) => this.heroNear(x, z, 70));
+      }
+    }
   }
 
   // -------------------------------------------------------------------------

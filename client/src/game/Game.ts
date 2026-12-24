@@ -32,7 +32,8 @@ import {
   newBody,
   newVehicleBody,
   padAt,
-  parkingSpots,
+  fleetColors,
+  CIV,
   restoreBoxes,
   stepBody,
   stepVehicle,
@@ -50,6 +51,7 @@ import {
   type Slot,
   type VehicleBody,
 } from "@st/shared";
+import { Crowd, type CivS } from "../civilians/Crowd";
 import type { Engine } from "../engine/Engine";
 import { Effects, fxStyle } from "../effects/Effects";
 import { HeroModel } from "../heroes/HeroModel";
@@ -176,6 +178,7 @@ interface RoomStateS {
   projs: MapLike<ProjS>;
   areas: MapLike<AreaS>;
   vehicles: MapLike<VehicleS>;
+  civs?: MapLike<CivS>;
   structures: MapLike<number>;
 }
 
@@ -342,6 +345,7 @@ export class Game {
   private carSteerVis = 0;
   private lookIdle = 0;
   private fleet: VehicleFleet;
+  private crowd: Crowd;
   private cars = new Map<number, CarVis>();
   // Destruction
   private structKnown = new Map<number, number>();
@@ -395,10 +399,12 @@ export class Game {
     engine.scene.add(this.effects.root);
     this.overlay = new Overlay(container);
     this.fleet = new VehicleFleet(
-      parkingSpots().map((c) => c.color),
+      fleetColors(),
       engine.quality,
     );
     engine.scene.add(this.fleet.root);
+    this.crowd = new Crowd(CIV.COUNT, engine.quality);
+    engine.scene.add(this.crowd.root);
     this.effects.setGround((x, z) => this.world.ground(x, z));
     this.minimap = new Minimap(210);
     this.resize();
@@ -454,6 +460,23 @@ export class Game {
         driving: () => this.carId,
         carSpeed: () => (this.car ? Math.hypot(this.car.vx, this.car.vz) : 0),
         structures: () => this.state?.structures.size ?? 0,
+        city: () => {
+          let civs = 0;
+          let alive = 0;
+          let near: { x: number; z: number; d: number } | null = null;
+          this.state?.civs?.forEach((c) => {
+            civs++;
+            if (c.st >= 2) return;
+            alive++;
+            const d = Math.hypot(c.x / 10 - this.body.x, c.z / 10 - this.body.z);
+            if (!near || d < near.d) near = { x: c.x / 10, z: c.z / 10, d };
+          });
+          let moving = 0;
+          this.state?.vehicles.forEach((v) => {
+            if (!v.driver && Math.abs(v.speed) > 3) moving++;
+          });
+          return { civs, alive, near, moving };
+        },
       };
       this.disposers.push(() => delete w.__st);
     }
@@ -1397,6 +1420,7 @@ export class Game {
       });
     });
     this.fleet.update(dt, time, this.engine.camera);
+    this.crowd.update(st.civs, dt, this.engine.camera, (x, z) => this.world.ground(x, z));
   }
 
   // -------------------------------------------------------------------------
@@ -1667,6 +1691,12 @@ export class Game {
           }
           break;
         }
+        case "civ": {
+          // a bystander killed: a thud and a puff of dust where they fall
+          this.effects.dust(e.x, e.y - 0.8, e.z, 2.5, 1.6, 0x9a9184);
+          audio.play("hurt", { x: e.x, y: e.y, z: e.z }, 0.35);
+          break;
+        }
         case "car": {
           const pos = { x: e.x, y: e.y, z: e.z };
           if (e.what === "enter" || e.what === "exit") {
@@ -1897,6 +1927,7 @@ export class Game {
     this.overlay.dispose();
     this.engine.scene.remove(this.fleet.root);
     this.fleet.dispose();
+    this.crowd.dispose();
     // Buildings destroyed in this room stand again for the next one.
     this.world.reset();
     this.env?.resetStructures?.();

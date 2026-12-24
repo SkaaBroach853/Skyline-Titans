@@ -2,7 +2,7 @@
 // the synced projectile state), hitscan / lightning beams, explosions with
 // flash lights, lingering ability zones, swing lines and channelled beams.
 import * as THREE from "three";
-import { HEROES, isHeroId, type HeroId, type Slot } from "@st/shared";
+import { HEROES, getWorld, isHeroId, type HeroId, type Slot } from "@st/shared";
 import type { SoundName } from "../systems/audio";
 
 // ---------------------------------------------------------------------------
@@ -499,6 +499,267 @@ function glowMat(color: number, opacity = 1) {
 }
 
 // ---------------------------------------------------------------------------
+// Lasers / channelled beams
+//
+// Each beam is a camera-facing ribbon (so it has the same thickness from any
+// angle, including from behind the hero looking down it) with a white-hot core,
+// a coloured sheath and energy ripples travelling along it. The segment is
+// clipped against the world so it never passes through walls. At the muzzle a
+// flare; at the hit point a blinding hot spot, sparks, smoke wisps, heat haze
+// and a molten scorch mark that cools down and fades.
+// ---------------------------------------------------------------------------
+let glowTex: THREE.Texture | null = null;
+function glowTexture(): THREE.Texture {
+  if (glowTex) return glowTex;
+  const n = 128;
+  const cv = document.createElement("canvas");
+  cv.width = cv.height = n;
+  const cx = cv.getContext("2d")!;
+  const g = cx.createRadialGradient(n / 2, n / 2, 0, n / 2, n / 2, n / 2);
+  g.addColorStop(0, "rgba(255,255,255,1)");
+  g.addColorStop(0.12, "rgba(255,255,255,0.85)");
+  g.addColorStop(0.3, "rgba(255,255,255,0.28)");
+  g.addColorStop(0.6, "rgba(255,255,255,0.07)");
+  g.addColorStop(1, "rgba(255,255,255,0)");
+  cx.fillStyle = g;
+  cx.fillRect(0, 0, n, n);
+  // thin horizontal lens streak
+  const s = cx.createLinearGradient(0, 0, n, 0);
+  s.addColorStop(0, "rgba(255,255,255,0)");
+  s.addColorStop(0.5, "rgba(255,255,255,0.55)");
+  s.addColorStop(1, "rgba(255,255,255,0)");
+  cx.fillStyle = s;
+  cx.fillRect(0, n / 2 - 1, n, 2);
+  glowTex = new THREE.CanvasTexture(cv);
+  glowTex.colorSpace = THREE.SRGBColorSpace;
+  return glowTex;
+}
+
+let beamGeo: THREE.BufferGeometry | null = null;
+/** Ribbon strip: aT along the beam (0..1), aU across (-1..1). */
+function beamGeometry(): THREE.BufferGeometry {
+  if (beamGeo) return beamGeo;
+  const seg = 48;
+  const pos = new Float32Array((seg + 1) * 2 * 3);
+  const t = new Float32Array((seg + 1) * 2);
+  const u = new Float32Array((seg + 1) * 2);
+  const idx: number[] = [];
+  for (let i = 0; i <= seg; i++) {
+    t[i * 2] = t[i * 2 + 1] = i / seg;
+    u[i * 2] = -1;
+    u[i * 2 + 1] = 1;
+    if (i < seg) {
+      const a = i * 2;
+      idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("aT", new THREE.BufferAttribute(t, 1));
+  g.setAttribute("aU", new THREE.BufferAttribute(u, 1));
+  g.setIndex(idx);
+  beamGeo = g;
+  return g;
+}
+
+function beamMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uA: { value: new THREE.Vector3() },
+      uB: { value: new THREE.Vector3() },
+      uWidth: { value: 0.3 },
+      uColor: { value: new THREE.Color() },
+      uCore: { value: new THREE.Color() },
+      uTime: { value: 0 },
+      uGrow: { value: 1 },
+      uAmt: { value: 1 },
+      uLen: { value: 1 },
+    },
+    vertexShader: /* glsl */ `
+      attribute float aT;
+      attribute float aU;
+      uniform vec3 uA;
+      uniform vec3 uB;
+      uniform float uWidth;
+      uniform float uGrow;
+      uniform float uTime;
+      uniform float uLen;
+      varying float vT;
+      varying float vU;
+      void main() {
+        float t = aT * uGrow;
+        vec3 p = mix(uA, uB, t);
+        vec3 d = normalize(uB - uA + vec3(1e-5));
+        vec3 v = normalize(cameraPosition - p);
+        vec3 side = cross(d, v);
+        float sl = length(side);
+        side = sl > 1e-4 ? side / sl : normalize(cross(d, vec3(0.0, 1.0, 0.001)));
+        // a little width breathing along the beam (energy surging through)
+        float surge = 1.0 + 0.12 * sin(aT * uLen * 1.7 - uTime * 55.0);
+        // slightly wider at the muzzle, where the beam has not yet collimated
+        float w = uWidth * surge * (1.0 + 0.6 * exp(-aT * uLen * 1.5));
+        p += side * aU * w;
+        vT = t;
+        vU = aU;
+        gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform vec3 uCore;
+      uniform float uTime;
+      uniform float uAmt;
+      uniform float uLen;
+      varying float vT;
+      varying float vU;
+      float h1(float x) { return fract(sin(x * 127.1) * 43758.5453); }
+      float n1(float x) { float i = floor(x); float f = fract(x); f = f * f * (3.0 - 2.0 * f); return mix(h1(i), h1(i + 1.0), f); }
+      void main() {
+        float u2 = vU * vU;
+        float x = vT * uLen;
+        // travelling energy ripples and fine turbulence
+        float ripple = 0.75 + 0.25 * sin(x * 2.3 - uTime * 70.0) * sin(x * 0.7 - uTime * 23.0);
+        float turb = 0.8 + 0.2 * n1(x * 3.0 - uTime * 90.0);
+        float core = exp(-u2 * 90.0);
+        float sheath = exp(-u2 * 6.0) * ripple * turb;
+        float haze = exp(-u2 * 2.0) * 0.18;
+        float flick = 0.92 + 0.08 * h1(floor(uTime * 60.0));
+        // saturated coloured sheath around a thin white-hot filament
+        vec3 sat = uColor * uColor * 1.6 + uColor * 0.2;
+        vec3 col = mix(uCore, vec3(1.0), 0.5) * core * 1.8 + sat * (sheath * 1.6 + haze);
+        // fade the very ends softly
+        float ends = smoothstep(0.0, 0.012, vT) * smoothstep(1.0, 0.985, vT);
+        gl_FragColor = vec4(col * uAmt * flick * mix(1.0, ends, 0.6), 1.0);
+      }`,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    toneMapped: false,
+    side: THREE.DoubleSide,
+  });
+}
+
+const MAX_SCORCH = 96;
+class Scorches {
+  readonly mesh: THREE.InstancedMesh;
+  private born: THREE.InstancedBufferAttribute;
+  private next = 0;
+  private mat: THREE.ShaderMaterial;
+  constructor() {
+    const geo = new THREE.PlaneGeometry(1, 1);
+    this.born = new THREE.InstancedBufferAttribute(new Float32Array(MAX_SCORCH).fill(-1e4), 1);
+    this.born.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute("aBorn", this.born);
+    this.mat = new THREE.ShaderMaterial({
+      uniforms: { uTime: { value: 0 }, uHot: { value: new THREE.Color(1, 0.45, 0.12) } },
+      vertexShader: /* glsl */ `
+        attribute float aBorn;
+        varying vec2 vUv;
+        varying float vAge;
+        varying float vSeed;
+        uniform float uTime;
+        void main() {
+          vUv = uv;
+          vAge = uTime - aBorn;
+          vSeed = aBorn * 7.13;
+          gl_Position = projectionMatrix * viewMatrix * modelMatrix * instanceMatrix * vec4(position, 1.0);
+        }`,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uHot;
+        varying vec2 vUv;
+        varying float vAge;
+        varying float vSeed;
+        float h2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        float n2(vec2 p) {
+          vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(h2(i), h2(i + vec2(1.0, 0.0)), f.x), mix(h2(i + vec2(0.0, 1.0)), h2(i + vec2(1.0, 1.0)), f.x), f.y);
+        }
+        void main() {
+          if (vAge < 0.0 || vAge > 9.0) discard;
+          vec2 d = vUv - 0.5;
+          float r = length(d) * 2.0;
+          float n = n2(d * 9.0 + vSeed) * 0.6 + n2(d * 21.0 + vSeed) * 0.4;
+          float rr = r + (n - 0.5) * 0.35;
+          if (rr > 1.0) discard;
+          // molten centre cooling from white-yellow through orange to a dull red, then black
+          float heat = exp(-vAge * 1.6) * smoothstep(0.55, 0.0, rr);
+          vec3 hot = mix(uHot, vec3(1.0, 0.92, 0.7), clamp(heat * 1.4 - 0.3, 0.0, 1.0));
+          float soot = smoothstep(1.0, 0.25, rr) * (0.55 + 0.45 * n);
+          float fade = 1.0 - smoothstep(6.0, 9.0, vAge);
+          vec3 col = mix(vec3(0.03, 0.025, 0.02), hot * 4.0, clamp(heat * 1.8, 0.0, 1.0));
+          float a = max(soot * 0.78 * fade, clamp(heat * 2.0, 0.0, 1.0));
+          gl_FragColor = vec4(col, a);
+        }`,
+      transparent: true,
+      depthWrite: false,
+      toneMapped: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.mesh = new THREE.InstancedMesh(geo, this.mat, MAX_SCORCH);
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = 1;
+    const zero = new THREE.Matrix4().makeScale(0, 0, 0);
+    for (let i = 0; i < MAX_SCORCH; i++) this.mesh.setMatrixAt(i, zero);
+  }
+
+  add(x: number, y: number, z: number, nx: number, ny: number, nz: number, size: number, time: number) {
+    const i = this.next;
+    this.next = (this.next + 1) % MAX_SCORCH;
+    _sn.set(nx, ny, nz).normalize();
+    _sq.setFromUnitVectors(_sz, _sn);
+    _sr.setFromAxisAngle(_sz, Math.random() * Math.PI * 2);
+    _sq.multiply(_sr);
+    _sp.set(x + nx * 0.025, y + ny * 0.025, z + nz * 0.025);
+    _ss.set(size, size, 1);
+    _sm.compose(_sp, _sq, _ss);
+    this.mesh.setMatrixAt(i, _sm);
+    this.mesh.instanceMatrix.needsUpdate = true;
+    this.born.setX(i, time);
+    this.born.needsUpdate = true;
+  }
+
+  update(time: number) {
+    this.mat.uniforms.uTime.value = time;
+  }
+
+  dispose() {
+    this.mesh.geometry.dispose();
+    this.mat.dispose();
+  }
+}
+const _sn = new THREE.Vector3();
+const _sz = new THREE.Vector3(0, 0, 1);
+const _sq = new THREE.Quaternion();
+const _sr = new THREE.Quaternion();
+const _sp = new THREE.Vector3();
+const _ss = new THREE.Vector3();
+const _sm = new THREE.Matrix4();
+
+interface Beam {
+  ribbon: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+  muzzle: THREE.Sprite;
+  hot: THREE.Sprite;
+  a: THREE.Vector3;
+  b: THREE.Vector3;
+  /** Surface normal at the hit, when the beam ends on the world. */
+  n: THREE.Vector3;
+  onSurface: boolean;
+  impact: boolean;
+  laser: boolean;
+  color: THREE.Color;
+  core: THREE.Color;
+  active: boolean;
+  touched: number;
+  age: number;
+  sparkAcc: number;
+  smokeAcc: number;
+  lastScorch: THREE.Vector3;
+  scorchT: number;
+}
+
+// ---------------------------------------------------------------------------
 // Effects
 // ---------------------------------------------------------------------------
 interface ProjVisual {
@@ -552,11 +813,16 @@ export class Effects {
   private areas = new Map<string, AreaVisual>();
   private lights: { light: THREE.PointLight; t: number; life: number; power: number }[] = [];
   private lines = new Map<string, THREE.Mesh>();
-  private beams = new Map<string, { mesh: THREE.Group; seen: boolean }>();
+  private beams = new Map<string, Beam>();
+  private scorches = new Scorches();
+  private clock = 0;
   private debris: Debris;
   private mist: Mist;
   /** Screen-space refraction (shockwaves); set by the game. */
-  distort: { shock(x: number, y: number, z: number, radius: number, life: number, strength?: number): void } | null = null;
+  distort: {
+    shock(x: number, y: number, z: number, radius: number, life: number, strength?: number): void;
+    addHeat?(x: number, y: number, z: number, r: number, k: number): void;
+  } | null = null;
   private ground: (x: number, z: number) => number = () => 0;
 
   constructor(quality: "low" | "medium" | "high") {
@@ -566,6 +832,7 @@ export class Effects {
     this.root.add(this.debris.mesh);
     this.mist = new Mist(quality === "low" ? 220 : quality === "medium" ? 420 : 600);
     this.root.add(this.mist.points);
+    this.root.add(this.scorches.mesh);
     const nLights = quality === "low" ? 0 : 4;
     for (let i = 0; i < nLights; i++) {
       const l = new THREE.PointLight(0xffffff, 0, 30, 2);
@@ -893,37 +1160,151 @@ export class Effects {
     m.scale.set(0.035, 0.035, l);
   }
 
-  /** Thick channelled beam (e.g. Core Beam) from a to b; call every frame while active. */
+  /**
+   * Channelled beam / laser from a toward b; call every frame while active,
+   * with nulls to stop. The beam is clipped against the world, so b is only
+   * the aim point: it ends on the first wall in the way.
+   */
   setChannel(id: string, a: THREE.Vector3 | null, b: THREE.Vector3 | null, key: string) {
     let e = this.beams.get(id);
     if (!a || !b) {
-      if (e) {
-        this.root.remove(e.mesh);
-        e.mesh.traverse((c) => ((c as THREE.Mesh).material as THREE.Material | undefined)?.dispose());
-        this.beams.delete(id);
-      }
+      if (e && e.active) this.endBeam(e);
       return;
     }
     const st = fxStyle(key);
+    const laser = key.endsWith(":power");
     if (!e) {
-      const g = new THREE.Group();
-      g.add(new THREE.Mesh(GEO.cyl, glowMat(st.core, 1)));
-      g.add(new THREE.Mesh(GEO.cyl, glowMat(st.color, 0.55)));
-      this.root.add(g);
-      e = { mesh: g, seen: true };
+      const mat = beamMaterial();
+      const ribbon = new THREE.Mesh(beamGeometry(), mat);
+      ribbon.frustumCulled = false;
+      ribbon.renderOrder = 11;
+      const sprite = (scale: number) => {
+        const sm = new THREE.SpriteMaterial({ map: glowTexture(), blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false, transparent: true });
+        const sp = new THREE.Sprite(sm);
+        sp.scale.setScalar(scale);
+        sp.renderOrder = 12;
+        return sp;
+      };
+      e = {
+        ribbon, mat, muzzle: sprite(0.6), hot: sprite(1.2),
+        a: new THREE.Vector3(), b: new THREE.Vector3(), n: new THREE.Vector3(0, 1, 0),
+        onSurface: false, impact: false, laser, color: new THREE.Color(), core: new THREE.Color(),
+        active: false, touched: 0, age: 0, sparkAcc: 0, smokeAcc: 0, lastScorch: new THREE.Vector3(1e9, 0, 0), scorchT: 0,
+      };
+      this.root.add(ribbon, e.muzzle, e.hot);
       this.beams.set(id, e);
     }
-    const l = a.distanceTo(b);
-    e.mesh.position.copy(a).lerp(b, 0.5);
-    e.mesh.lookAt(b);
-    const w = 0.3 + Math.sin(performance.now() * 0.03) * 0.04;
-    e.mesh.children[0].scale.set(w, w, l);
-    e.mesh.children[1].scale.set(w * 3, w * 3, l);
-    if (Math.random() < 0.6) this.burst(b.x, b.y, b.z, st.color, 3, 8, 0.3, 0.6);
+    if (!e.active) {
+      e.active = true;
+      e.age = 0;
+      e.lastScorch.set(1e9, 0, 0);
+    }
+    e.laser = laser;
+    e.touched = this.clock;
+    e.color.setHex(st.color);
+    e.core.setHex(st.core);
+    e.a.copy(a);
+    // clip against walls / terrain between the emitter and the aim point
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dz = b.z - a.z;
+    const len = Math.hypot(dx, dy, dz) || 1e-3;
+    const hit = getWorld().raycast(a.x, a.y, a.z, dx / len, dy / len, dz / len, len + 0.75);
+    if (hit) {
+      e.b.set(hit.x, hit.y, hit.z);
+      e.n.set(hit.nx, hit.ny, hit.nz);
+      e.onSurface = true;
+      e.impact = true;
+    } else {
+      e.b.copy(b);
+      e.onSurface = false;
+      // ending in open air far away (nothing hit): no impact splash in mid-air
+      e.impact = len < 110;
+      e.n.set(-dx / len, -dy / len, -dz / len);
+    }
+  }
+
+  private endBeam(e: Beam) {
+    e.active = false;
+    e.ribbon.visible = false;
+    e.muzzle.visible = false;
+    e.hot.visible = false;
+  }
+
+  /** Per-frame beam visuals, sparks, smoke, scorch marks and heat haze. */
+  private updateBeams(dt: number, time: number) {
+    for (const e of this.beams.values()) {
+      if (!e.active) continue;
+      // the caller stopped updating (hero vanished): switch it off
+      if (this.clock - e.touched > 0.25) {
+        this.endBeam(e);
+        continue;
+      }
+      e.age += dt;
+      const u = e.mat.uniforms;
+      const len = e.a.distanceTo(e.b);
+      (u.uA.value as THREE.Vector3).copy(e.a);
+      (u.uB.value as THREE.Vector3).copy(e.b);
+      (u.uColor.value as THREE.Color).copy(e.color);
+      (u.uCore.value as THREE.Color).copy(e.core);
+      u.uTime.value = time;
+      u.uLen.value = len;
+      // the beam shoots out over ~60 ms, then holds
+      u.uGrow.value = Math.min(1, e.age / 0.06);
+      u.uAmt.value = Math.min(1, e.age / 0.03);
+      u.uWidth.value = e.laser ? 0.055 : 0.24;
+      e.ribbon.visible = true;
+      const flick = 0.85 + 0.15 * Math.sin(time * 61) * Math.sin(time * 23);
+      e.muzzle.visible = true;
+      e.muzzle.position.copy(e.a);
+      e.muzzle.scale.setScalar((e.laser ? 0.55 : 1.4) * flick);
+      e.muzzle.material.color.copy(e.color).lerp(e.core, 0.35).multiplyScalar(1.6);
+      const grown = e.age >= 0.06;
+      e.hot.visible = e.impact && grown;
+      if (!e.hot.visible) continue;
+      // impact hot spot, pulled slightly toward the emitter so walls do not clip it
+      tmpV.copy(e.a).sub(e.b).normalize();
+      e.hot.position.copy(e.b).addScaledVector(tmpV, 0.25);
+      e.hot.scale.setScalar((e.laser ? 1.1 : 2.6) * (0.85 + 0.3 * Math.random()));
+      e.hot.material.color.setRGB(1, 0.86, 0.62).lerp(e.color, 0.25).multiplyScalar(1.8);
+      const { x, y, z } = e.b;
+      const n = e.n;
+      // sparks: thrown out of the surface, falling, orange-white
+      e.sparkAcc += dt * (e.laser ? 55 : 80);
+      tmpC.setRGB(1, 0.72, 0.36);
+      while (e.sparkAcc >= 1) {
+        e.sparkAcc -= 1;
+        const sp = 4 + Math.random() * 9;
+        const rx = (Math.random() - 0.5) * 1.6;
+        const ry = (Math.random() - 0.5) * 1.6;
+        const rz = (Math.random() - 0.5) * 1.6;
+        this.particles.emit(x + n.x * 0.05, y + n.y * 0.05, z + n.z * 0.05, (n.x + rx) * sp, (n.y + ry) * sp + 2, (n.z + rz) * sp, tmpC, 0.1 + Math.random() * 0.14, 0.25 + Math.random() * 0.4, 20, 0.4);
+      }
+      if (!e.onSurface) continue;
+      // smoke wisps curling off the burn
+      e.smokeAcc += dt * 9;
+      tmpC.setRGB(0.34, 0.32, 0.31);
+      while (e.smokeAcc >= 1) {
+        e.smokeAcc -= 1;
+        this.mist.emit(x + n.x * 0.2, y + n.y * 0.2, z + n.z * 0.2, n.x * 0.8 + (Math.random() - 0.5) * 0.6, 1.2 + Math.random() * 1.2, n.z * 0.8 + (Math.random() - 0.5) * 0.6, 0.35 + Math.random() * 0.4, 1.1 + Math.random() * 0.8, 0.32, 3.2, 1.2, tmpC);
+      }
+      // heat shimmer over the burn
+      this.distort?.addHeat?.(x + n.x * 0.4, y + n.y * 0.4 + 0.3, z + n.z * 0.4, e.laser ? 0.7 : 1.4, 0.8);
+      // molten scorch mark: a new one whenever the beam has swept on, or every so often
+      e.scorchT -= dt;
+      if (e.scorchT <= 0 || e.lastScorch.distanceToSquared(e.b) > (e.laser ? 0.022 : 0.16)) {
+        e.scorchT = 0.35;
+        e.lastScorch.copy(e.b);
+        this.scorches.add(x, y, z, n.x, n.y, n.z, (e.laser ? 0.45 : 1.3) * (0.85 + Math.random() * 0.3), time);
+      }
+    }
   }
 
   // ---- frame update -------------------------------------------------------
   update(dt: number, time: number) {
+    this.clock += dt;
+    this.updateBeams(dt, time);
+    this.scorches.update(time);
     for (const p of this.projs.values()) {
       p.age += dt;
       p.x += p.vx * dt;
@@ -1121,6 +1502,13 @@ export class Effects {
     this.particles.dispose();
     this.debris.dispose();
     this.mist.dispose();
+    for (const e of this.beams.values()) {
+      e.mat.dispose();
+      e.muzzle.material.dispose();
+      e.hot.material.dispose();
+    }
+    this.beams.clear();
+    this.scorches.dispose();
     this.root.removeFromParent();
   }
 }

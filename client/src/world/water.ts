@@ -9,8 +9,13 @@ import { buildWaterGeometry } from "./terrain";
 import type { Quality } from "./Environment";
 
 /** Swell amplitude scale (m) at a water point; mirrored in the vertex shader. */
-export function swellAmp(x: number, depth: number): number {
-  const sea = x > 400 ? 1 : 0;
+/** Open bay (swell, surf) vs lake/river water (calm). Mirrored in the shaders. */
+export function isSeaWater(x: number, z: number): boolean {
+  return x > 400 && z < 560 + Math.max(0, x - 760) * 0.45;
+}
+
+export function swellAmp(x: number, depth: number, z = 0): number {
+  const sea = isSeaWater(x, z) ? 1 : 0;
   const a = sea ? 0.34 : 0.06;
   const t = Math.min(1, Math.max(0, (depth - 0.3) / 3.7));
   return a * t * t * (3 - 2 * t);
@@ -36,7 +41,7 @@ export function buildWater(atmo: AtmoUniforms, spacing: number, quality: Quality
         vDepth = aDepth;
         vSwell = vec3(0.0);
 #ifdef ST_WAVES
-        float sea = step(400.0, wp.x);
+        float sea = step(400.0, wp.x) * step(wp.z, 560.0 + max(0.0, wp.x - 760.0) * 0.45);
         float amp = mix(0.06, 0.34, sea) * smoothstep(0.3, 4.0, aDepth);
         amp *= 1.0 - smoothstep(380.0, 900.0, length(wp.xz - cameraPosition.xz));
         if (amp > 0.001) {
@@ -81,7 +86,7 @@ export function buildWater(atmo: AtmoUniforms, spacing: number, quality: Quality
         // Low-frequency phase warp breaks up the regular swell bands.
         stWarp = stNoise(p * 0.011) * 7.0 + stNoise(p * 0.027 + 3.1) * 3.0;
         float fade = 1.0 - smoothstep(0.08, 0.35, stFoot * 0.33 / 6.2832 * 6.0);
-        float lake = 1.0 - step(400.0, vWp.x);
+        float lake = 1.0 - step(400.0, vWp.x) * step(vWp.z, 560.0 + max(0.0, vWp.x - 760.0) * 0.45);
         vec2 g = vec2(0.0);
         g += stWave(p, normalize(vec2(1.0, 0.3)), 0.19, 0.06, 1.0);
         g += stWave(p, normalize(vec2(-0.4, 1.0)), 0.31, 0.05, 1.4);
@@ -137,6 +142,14 @@ export function buildWater(atmo: AtmoUniforms, spacing: number, quality: Quality
         float foam = (1.0 - smoothstep(0.0, 0.8, vDepth))
           * smoothstep(0.35, 0.75, stNoise(p * 0.7 + vec2(t * 0.35, -t * 0.2)) + 0.35 * sin(vDepth * 10.0 - t * 1.8));
         float crest = smoothstep(0.62, 0.95, vSwell.z) * smoothstep(0.45, 0.8, stNoise(p * 0.5 + t * 0.3)) * (1.0 - lake);
+        // Rolling surf lines breaking on Sunset Beach.
+        float beach = vWp.z < 0.0 ? smoothstep(640.0, 780.0, vWp.x) * (1.0 - lake) : 0.0;
+        if (beach > 0.0) {
+          float ph = vDepth * 2.1 + t * 1.25 + stNoise(p * 0.03) * 3.0;
+          float band = smoothstep(0.78, 0.97, sin(ph)) * smoothstep(0.15, 0.7, vDepth) * (1.0 - smoothstep(1.6, 3.8, vDepth));
+          band *= 0.55 + 0.45 * stNoise(p * 0.35 + vec2(t * 0.4, 0.0));
+          foam = max(foam, band * beach);
+        }
         foam = clamp(foam + crest * 0.7, 0.0, 1.0);
         col = mix(col, vec3(0.7, 0.72, 0.7) * sunUp, foam * 0.75);
         float alpha = mix(0.3, 0.95, smoothstep(0.0, 3.2, vDepth));

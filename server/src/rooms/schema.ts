@@ -106,6 +106,24 @@ export const VehicleState = schema(
 );
 export type VehicleState = SchemaType<typeof VehicleState>;
 
+/**
+ * A pedestrian. Positions are decimetres in int16 (±3.2 km) and the heading is
+ * 1/256 of a turn, so a crowd of ~60 costs very little bandwidth.
+ */
+export const CivState = schema(
+  {
+    x: t.int16(),
+    y: t.int16(),
+    z: t.int16(),
+    yaw: t.uint8(),
+    /** 0 walk, 1 run, 2 dead, 3 gone, 4 standing. */
+    st: t.uint8(),
+    kind: t.uint8(),
+  },
+  "CivState",
+);
+export type CivState = SchemaType<typeof CivState>;
+
 export const MatchState = schema(
   {
     mode: t.string().default("freeroam"),
@@ -141,6 +159,7 @@ export const RoomState = schema(
     projs: t.map(ProjState),
     areas: t.map(AreaState),
     vehicles: t.map(VehicleState),
+    civs: t.map(CivState),
     /** Damaged structures: root box id -> 0..99 damage %, 100 = collapsed. */
     structures: t.map("uint8"),
   },

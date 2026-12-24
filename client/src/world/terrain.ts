@@ -5,21 +5,20 @@
 // hills keep rising toward the backdrop mountains, and on the east side they
 // slope down into the sea so the coastline reaches the horizon cleanly.
 import * as THREE from "three";
-import { Noise2D, WORLD, groundHeight, smoothstep } from "@st/shared";
+import { MIRROR_LAKE, Noise2D, ROAD_HALF, WORLD, groundHeight, roadAt, smoothstep } from "@st/shared";
 
-/** Half-extent of the terrain mesh (m). Beyond this the backdrop ring takes over. */
-export const TERRAIN_EXTENT = 1300;
+/** Half-extent of the terrain mesh (m). Beyond this the far-land disc takes over. */
+export const TERRAIN_EXTENT = 2400;
 
-/** Terrain height for rendering (exact groundHeight inside the world). */
+/** Terrain height for rendering (exact groundHeight inside the playable world). */
 export function terrainHeight(x: number, z: number): number {
   const h = groundHeight(x, z);
   const m = Math.max(Math.abs(x), Math.abs(z));
-  if (m <= 700) return h;
-  // East: lower the coastal hills into the sea.
-  const east = smoothstep(720, 1050, x);
-  // West / north / south: rise toward the distant mountains.
-  const rise = smoothstep(700, TERRAIN_EXTENT, Math.max(-x, Math.abs(z))) * 70;
-  return THREE.MathUtils.lerp(h + rise, -10, east);
+  if (m <= WORLD.HALF) return h;
+  // Beyond the playable edge the land keeps climbing toward the backdrop
+  // ranges (the bay stays open to the sea in the east).
+  const rise = smoothstep(WORLD.HALF, TERRAIN_EXTENT, Math.max(-x, Math.abs(z))) * 170;
+  return h + rise * smoothstep(-1, 8, h);
 }
 
 /** Build a sorted list of sample coordinates with per-range spacing. */
@@ -81,23 +80,128 @@ function toGeometry(g: GridData): THREE.BufferGeometry {
   return geo;
 }
 
+/** Outer-ring LOD bounds: fine spacing inside R_FINE (and over the falls canyon). */
+const R_FINE = 780;
+const FALLS_RECT = { x0: 180, x1: 560, z0: R_FINE, z1: 1140 } as const;
+
+function inFineLod(x: number, z: number): boolean {
+  if (Math.abs(x) <= R_FINE && Math.abs(z) <= R_FINE) return true;
+  return x >= FALLS_RECT.x0 && x <= FALLS_RECT.x1 && z >= FALLS_RECT.z0 && z <= FALLS_RECT.z1;
+}
+
+/** Terrain mesh vertex spacing around (x, z) for a quality's base spacing. */
+export function terrainSpacingAt(spacing: number, x: number, z: number): number {
+  if (inFineLod(x, z)) return spacing;
+  if (Math.max(Math.abs(x), Math.abs(z)) <= WORLD.HALF + 30) return spacing * 2;
+  return Math.max(spacing * 5, 40);
+}
+
+/**
+ * One tensor-grid patch. Heights are evaluated once per vertex; interior
+ * normals come from grid differences, border normals analytically (so they
+ * match the neighbouring patch). Cells for which skip() is true are left out,
+ * and every border between kept cells and anything else gets a skirt hanging
+ * below the surface: it hides the T-junction cracks between LOD levels.
+ */
+function addPatch(
+  g: GridData,
+  xs: number[],
+  zs: number[],
+  spacing: number,
+  skip: (x0: number, x1: number, z0: number, z1: number) => boolean,
+) {
+  const T = terrainHeight;
+  const nx = xs.length;
+  const nz = zs.length;
+  const hgt = new Float32Array(nx * nz);
+  for (let j = 0; j < nz; j++) {
+    for (let i = 0; i < nx; i++) {
+      const x = xs[i];
+      const z = zs[j];
+      hgt[j * nx + i] = Math.abs(x) < 499 && Math.abs(z) < 499 ? 0 : T(x, z);
+    }
+  }
+  const kept = new Uint8Array((nx - 1) * (nz - 1));
+  for (let j = 0; j < nz - 1; j++) for (let i = 0; i < nx - 1; i++) kept[j * (nx - 1) + i] = skip(xs[i], xs[i + 1], zs[j], zs[j + 1]) ? 0 : 1;
+  const base = g.pos.length / 3;
+  const press = ROAD_HALF + spacing * 1.5;
+  const eps = Math.max(1, spacing * 0.5);
+  const nrm: number[] = [];
+  for (let j = 0; j < nz; j++) {
+    for (let i = 0; i < nx; i++) {
+      const x = xs[i];
+      const z = zs[j];
+      let h = hgt[j * nx + i];
+      let dx: number;
+      let dz: number;
+      if (i > 0 && i < nx - 1 && j > 0 && j < nz - 1) {
+        dx = (hgt[j * nx + i + 1] - hgt[j * nx + i - 1]) / (xs[i + 1] - xs[i - 1]);
+        dz = (hgt[(j + 1) * nx + i] - hgt[(j - 1) * nx + i]) / (zs[j + 1] - zs[j - 1]);
+      } else if (Math.abs(x) <= 500 && Math.abs(z) <= 500) {
+        dx = 0;
+        dz = 0;
+      } else {
+        dx = (T(x + eps, z) - T(x - eps, z)) / (2 * eps);
+        dz = (T(x, z + eps) - T(x, z - eps)) / (2 * eps);
+      }
+      if (Math.max(Math.abs(x), Math.abs(z)) > 500) {
+        const r = roadAt(x, z);
+        if (r && r.d < press) h = Math.min(h, r.y - 0.35);
+      }
+      const l = Math.hypot(dx, 1, dz);
+      g.pos.push(x, h, z);
+      nrm.push(-dx / l, 1 / l, -dz / l);
+    }
+  }
+  for (const v of nrm) g.nrm.push(v);
+  const drop = 3 + spacing * 0.7;
+  const skirt = (a: number, b: number) => {
+    const k = g.pos.length / 3;
+    for (const v of [a, b]) {
+      g.pos.push(g.pos[v * 3], g.pos[v * 3 + 1] - drop, g.pos[v * 3 + 2]);
+      g.nrm.push(g.nrm[v * 3], g.nrm[v * 3 + 1], g.nrm[v * 3 + 2]);
+    }
+    // Both windings: the skirt is seen from whichever side the crack opens.
+    g.idx.push(a, k, b, b, k, k + 1, a, b, k, b, k + 1, k);
+  };
+  const keptAt = (i: number, j: number) => i >= 0 && j >= 0 && i < nx - 1 && j < nz - 1 && kept[j * (nx - 1) + i] === 1;
+  for (let j = 0; j < nz - 1; j++) {
+    for (let i = 0; i < nx - 1; i++) {
+      if (!keptAt(i, j)) continue;
+      const a = base + j * nx + i;
+      const b2 = a + 1;
+      const c = a + nx;
+      const d = c + 1;
+      g.idx.push(a, c, b2, b2, c, d);
+      // Skirts on borders, except along the flat city seam (h = 0 on both sides).
+      const city = (x0: number, x1: number, z0: number, z1: number) => Math.max(Math.abs(x0), Math.abs(x1)) <= 500.01 && Math.max(Math.abs(z0), Math.abs(z1)) <= 500.01;
+      if (!keptAt(i, j - 1) && !city(xs[i], xs[i + 1], zs[j], zs[j])) skirt(a, b2);
+      if (!keptAt(i, j + 1) && !city(xs[i], xs[i + 1], zs[j + 1], zs[j + 1])) skirt(c, d);
+      if (!keptAt(i - 1, j) && !city(xs[i], xs[i], zs[j], zs[j + 1])) skirt(a, c);
+      if (!keptAt(i + 1, j) && !city(xs[i + 1], xs[i + 1], zs[j], zs[j + 1])) skirt(b2, d);
+    }
+  }
+}
+
 /**
  * Terrain: a flat-city piece ([-500, 500]^2, coarse except around the lake)
- * plus four outer strips that share one global sample axis, so the hilly seams
- * between strips have matching vertices. The city-to-strip seams lie on h = 0
- * exactly, so T-junctions there cannot crack.
+ * plus nested LOD patches outside it: fine spacing out to R_FINE (and over
+ * the Silver Falls canyon), double spacing to the playable edge, coarse to
+ * the extent. Patch borders are aligned (shared break points) and skirted.
+ * The city-to-grid seam lies on h = 0, so T-junctions there cannot crack.
+ * Under the roads the mesh is pressed just below the road surface: the road
+ * ribbon (outer.ts) is drawn on top.
  */
 export function buildTerrainGeometry(spacing: number): THREE.BufferGeometry {
   const E = TERRAIN_EXTENT;
-  const coarse = Math.max(spacing * 4, 22);
-  const A = axis([
-    [-E, -740, coarse],
-    [-740, 740, spacing],
-    [740, E, coarse],
-  ]);
+  const H = WORLD.HALF + 30;
+  const s2 = spacing * 2;
+  const coarse = Math.max(spacing * 5, 40);
   const g: GridData = { pos: [], nrm: [], idx: [] };
   const eps = Math.max(1, spacing * 0.5);
-  const H = terrainHeight;
+  const T = terrainHeight;
+  const R = R_FINE;
+  const F = FALLS_RECT;
 
   // City piece: fine only over the lake bowl.
   const lake = Math.min(spacing, 5);
@@ -111,13 +215,36 @@ export function buildTerrainGeometry(spacing: number): THREE.BufferGeometry {
     [40, 200, lake],
     [200, 500, 40],
   ]);
-  addGrid(g, cx, cz, H, eps);
+  addGrid(g, cx, cz, T, eps);
 
-  // Outer strips.
-  addGrid(g, A, clip(A, 500, E), H, eps); // north (+z)
-  addGrid(g, A, clip(A, -E, -500), H, eps); // south (-z)
-  addGrid(g, clip(A, -E, -500), clip(A, -500, 500), H, eps); // west
-  addGrid(g, clip(A, 500, E), clip(A, -500, 500), H, eps); // east (sea floor + island)
+  const inside = (x0: number, x1: number, z0: number, z1: number, a: number, b: number, c: number, d: number) =>
+    x0 >= a - 0.01 && x1 <= b + 0.01 && z0 >= c - 0.01 && z1 <= d + 0.01;
+  // Fine ring around the city.
+  addPatch(
+    g,
+    axis([[-R, -500, spacing], [-500, F.x0, spacing], [F.x0, 500, spacing], [500, F.x1, spacing], [F.x1, R, spacing]]),
+    axis([[-R, -500, spacing], [-500, 500, spacing], [500, R, spacing]]),
+    spacing,
+    (x0, x1, z0, z1) => inside(x0, x1, z0, z1, -500, 500, -500, 500),
+  );
+  // Silver Falls canyon.
+  addPatch(g, axis([[F.x0, 500, spacing], [500, F.x1, spacing]]), axis([[F.z0, F.z1, spacing]]), spacing, () => false);
+  // Middle ring to the playable edge.
+  addPatch(
+    g,
+    axis([[-H, -R, s2], [-R, F.x0, s2], [F.x0, F.x1, s2], [F.x1, R, s2], [R, H, s2]]),
+    axis([[-H, -R, s2], [-R, R, s2], [R, F.z1, s2], [F.z1, H, s2]]),
+    s2,
+    (x0, x1, z0, z1) => inside(x0, x1, z0, z1, -R, R, -R, R) || inside(x0, x1, z0, z1, F.x0, F.x1, F.z0, F.z1),
+  );
+  // Coarse backdrop out to the extent.
+  addPatch(
+    g,
+    axis([[-E, -H, coarse], [-H, H, coarse], [H, E, coarse]]),
+    axis([[-E, -H, coarse], [-H, H, coarse], [H, E, coarse]]),
+    coarse,
+    (x0, x1, z0, z1) => inside(x0, x1, z0, z1, -H, H, -H, H),
+  );
   return toGeometry(g);
 }
 
@@ -144,6 +271,8 @@ export function buildWaterGeometry(spacing: number): THREE.BufferGeometry {
     for (let j = 0; j < zs.length - 1; j++) {
       for (let i = 0; i < w - 1; i++) {
         const a = base + j * w + i;
+        // Cells entirely on dry land (all corners > 1.5 m above the water) are hidden anyway.
+        if (Math.max(dep[a], dep[a + 1], dep[a + w], dep[a + w + 1]) < -1.5) continue;
         idx.push(a, a + w, a + 1, a + 1, a + w, a + w + 1);
       }
     }
@@ -153,17 +282,26 @@ export function buildWaterGeometry(spacing: number): THREE.BufferGeometry {
 
   // Lake.
   grid(axis([[105, 295, fine]]), axis([[55, 185, fine]]), depth);
-  // Sea inside the terrain extent (finer around the island and shore).
+  // Bay inside the terrain extent (finer near the harbor, island and shores).
+  const H = WORLD.HALF;
   const sx = axis([
     [495, 720, Math.max(fine, 5)],
-    [720, E, 25],
+    [720, H, 10],
+    [H, E, 30],
   ]);
   const sz = axis([
-    [-E, -720, 25],
+    [-E, -H, 30],
+    [-H, -720, 10],
     [-720, 720, Math.max(fine, 5) * 1.6],
-    [720, E, 25],
+    [720, H, 10],
+    [H, E, 30],
   ]);
   grid(sx, sz, depth);
+  // Silver River canyon and its plunge pool.
+  grid(axis([[262, 495, Math.max(fine, 4)]]), axis([[440, 1062, Math.max(fine, 4)]]), depth);
+  // Mirror Lake.
+  const L = MIRROR_LAKE;
+  grid(axis([[L.x - L.rx * 1.45, L.x + L.rx * 1.45, Math.max(fine, 5)]]), axis([[L.z - L.rz * 1.45, L.z + L.rz * 1.45, Math.max(fine, 5)]]), depth);
   // (Beyond the terrain extent the far-land disc draws the open sea.)
   const geo = new THREE.BufferGeometry();
   geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
@@ -175,7 +313,7 @@ export function buildWaterGeometry(spacing: number): THREE.BufferGeometry {
 
 // ---------------------------------------------------------------- far land
 const farNoise = new Noise2D(WORLD.SEED + 101);
-const RING_R = [1150, 1300, 1450, 1620, 1800, 1990, 2200, 2350, 2700, 3400];
+const RING_R = [2350, 2500, 2650, 2820, 3000, 3190, 3400, 3550, 3900, 4600];
 const RING_LIFT = [-40, 10, 50, 85, 95, 80, 48, 30, 28, 30];
 const RING_AMP = [0, 0.3, 0.6, 0.85, 1.0, 0.95, 0.7, 0.35, 0.3, 0.25];
 
@@ -202,18 +340,18 @@ function naturalFar(x: number, z: number): number {
   const hills = 30 + n.fbm(x * 0.0005 + 11, z * 0.0005, 4) * 150 + n.fbm(x * 0.002, z * 0.002 + 3, 3) * 35;
   const mask = smoothstep(-0.05, 0.3, n.fbm(x * 0.00008, z * 0.00008 + 4, 2));
   const ranges = n.ridged(x * 0.00025 + 3, z * 0.00025 + 9, 5) * 1100 * mask * smoothstep(3800, 8000, r);
-  const land = THREE.MathUtils.lerp(ring, hills + ranges, smoothstep(2500, 4300, r));
+  const land = THREE.MathUtils.lerp(ring, hills + ranges, smoothstep(3700, 5500, r));
   // Ocean to the east, widening with distance; a noisy coastline.
   const c0 = THREE.MathUtils.lerp(0.6, -0.2, smoothstep(2200, 16000, r));
   const coast = n.fbm(x * 0.00035 + 2, z * 0.00035 + 2, 4) * 0.45;
   const sea = smoothstep(c0 - 0.05, c0 + 0.05, ca + coast);
   // Near the city the old headland taper (opening between ~40 and ~72 degrees).
-  const nearOpen = THREE.MathUtils.smoothstep(ca, Math.cos((72 * Math.PI) / 180), Math.cos((40 * Math.PI) / 180)) * (1 - smoothstep(2400, 3200, r));
+  const nearOpen = THREE.MathUtils.smoothstep(ca, Math.cos((50 * Math.PI) / 180), Math.cos((22 * Math.PI) / 180)) * (1 - smoothstep(3600, 4400, r));
   const s = Math.max(sea, nearOpen);
   const depth = -14 - Math.min(r * 0.003, 70);
   let h = THREE.MathUtils.lerp(land, depth, s);
   // Islands scattered in the ocean.
-  if (s > 0.5 && r > 3000) {
+  if (s > 0.5 && r > 4200) {
     const isl = n.fbm(x * 0.0011 + 7, z * 0.0011 + 1, 4);
     if (isl > 0.28) h = Math.max(h, (isl - 0.28) * 700 - 12);
   }
@@ -234,13 +372,14 @@ export function farHeight(x: number, z: number): number {
 export const FAR_RADIUS = 34000;
 
 /**
- * Polar far-land disc from r = 1050 to FAR_RADIUS. Vertex y is clamped to the
+ * Polar far-land disc from just inside the terrain extent to FAR_RADIUS. Vertex y is clamped to the
  * sea surface; aH carries the true ground height for shading (sea vs land).
  */
 export function buildFarLandGeometry(segments: number, nearStep: number): THREE.BufferGeometry {
   const radii: number[] = [];
-  for (let r = 1050; r < 3300; r += nearStep) radii.push(r);
-  for (let r = 3300; r < FAR_RADIUS; r *= 1.055) radii.push(r);
+  const r0 = TERRAIN_EXTENT - 150;
+  for (let r = r0; r < 4500; r += nearStep) radii.push(r);
+  for (let r = 4500; r < FAR_RADIUS; r *= 1.055) radii.push(r);
   radii.push(FAR_RADIUS);
   const E = TERRAIN_EXTENT;
   const Y = WORLD.WATER_Y;

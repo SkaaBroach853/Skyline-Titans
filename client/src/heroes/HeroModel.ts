@@ -277,7 +277,13 @@ export class HeroModel {
   private mSide = 0;
   private mAcc = 0;
   private mLat = 0;
+  /** Smoothed vertical velocity / acceleration (m/s, m/s^2). */
+  private mVy = 0;
+  private mAy = 0;
   private boostAmt = 0;
+  // flight pose layers (hover, forward, strafe, climb, descend, dive, backward), blended by weight
+  private readonly flyBuf = Array.from({ length: 7 }, () => new Float32Array(NB * 3));
+  private readonly flyW = new Float32Array(7);
 
   // gadgets (aegis: folding missile pods + wrist lasers)
   private readonly gadgets: { podR: THREE.Bone; podL: THREE.Bone; lzR: THREE.Bone; lzL: THREE.Bone; rest: THREE.Vector3[] } | null;
@@ -645,8 +651,12 @@ export class HeroModel {
     this.mYawAcc += (clamp((this.mTurn - pt) / dt, -60, 60) - this.mYawAcc) * (1 - Math.exp(-dt * 10));
     this.mFwd = this.vwx * fx + this.vwz * fz;
     this.mSide = this.vwx * rx + this.vwz * rz;
-    this.mAcc = clamp(s.accel ?? this.awx * fx + this.awz * fz, -250, 250);
+    // remote heroes send accel 0: derive it from the smoothed velocity instead
+    this.mAcc = clamp(s.accel ? s.accel : this.awx * fx + this.awz * fz, -250, 250);
     this.mLat = clamp(this.awx * rx + this.awz * rz, -120, 120);
+    const pvy = this.mVy;
+    this.mVy += (clamp(s.vy, -400, 400) - this.mVy) * kv;
+    this.mAy += (clamp((this.mVy - pvy) / dt, -150, 150) - this.mAy) * ka;
   }
 
   /**
@@ -670,7 +680,10 @@ export class HeroModel {
         case "fly": {
           gain = 1;
           bankT = clamp(Math.atan2(lat, 9.8 * 0.8), -MAX_BANK, MAX_BANK);
-          bankT += clamp(this.mSide * 0.012, -0.22, 0.22) * (1 - fast);
+          // sustained strafe: the thrust vector tilts toward the travel side (like a
+          // helicopter), less so when the body is already diving forward
+          const fwdW = smooth(this.mFwd, 3, 14);
+          bankT += 0.42 * Math.tanh(this.mSide / 15) * (1 - 0.75 * fwdW);
           break;
         }
         case "ground":
@@ -736,7 +749,7 @@ export class HeroModel {
     T[21] = 0;
     T[22] = -0.22 * tn; // head leads into the turn
     T[23] = -0.42 * tn;
-    T[24] = 0.4 * this.bank * (alive ? 1 : 0); // and partly levels the horizon
+    T[24] = (mode === "fly" ? 0.62 : 0.4) * this.bank * (alive ? 1 : 0); // and partly levels the horizon
     T[25] = 0;
     T[26] = -0.45 * u; // cape swings to the outside
     T[27] = 0;
@@ -771,6 +784,27 @@ export class HeroModel {
       F[4] = -0.15 * fa * hz;
       F[5] = -0.15 * fa * hz;
       F[25] = -0.5 * fa;
+      if (mode === "fly") {
+        // vertical acceleration: thrusting up loads the limbs (knees straighten, arms drop),
+        // braking a climb / starting a drop floats them (knees fold, arms lift)
+        const ay = clamp(this.mAy, -80, 80) * (1 - hz);
+        F[14] += 0.3 * ay;
+        F[15] += 0.3 * ay;
+        F[8] -= 0.12 * ay;
+        F[10] -= 0.12 * ay;
+        F[1] -= 0.16 * ay;
+        F[3] += 0.16 * ay;
+        F[4] -= 0.1 * ay;
+        F[5] -= 0.1 * ay;
+        // strafe acceleration: hips lead, legs and arms lag to the other side
+        // (only for sideways movement: in fast forward turns the centripetal pull is handled above)
+        const la = clamp(this.mLat, -80, 80) * (1 - 0.6 * hz) * (1 - smooth(this.mFwd, 3, 14));
+        F[9] -= 0.22 * la;
+        F[11] -= 0.22 * la;
+        F[1] -= 0.14 * la;
+        F[3] -= 0.14 * la;
+        F[21] += 0.06 * la;
+      }
       for (let i = 0; i < NCH; i++) F[i] = clamp(F[i], -60, 60);
     }
 
@@ -1065,42 +1099,124 @@ export class HeroModel {
   }
 
   /**
-   * Flight: hover (upright, legs dangling with a gentle counter-swing) blends
-   * into the cruise pose with speed, and into the boost dive (body horizontal
-   * along the travel direction, legs together and trailing, arms per design).
-   * Braking pitches the body back and flings the legs / arms forward.
+   * Flight is a blend of layered poses chosen from the velocity in the hero's
+   * own frame (forward / sideways / vertical), so every direction has its
+   * own body language:
+   *   - hover: upright, slow bob, small corrective limb motion, palms down;
+   *   - forward: the body lines up with the travel direction (cruise -> boost
+   *     dive), brakes by flaring up with arms and legs thrown forward;
+   *   - strafe: hips lead, legs trail, the trailing arm reaches out and pushes
+   *     (the whole body also rolls toward the travel side, see dynamics());
+   *   - climb: upright rocket pose, legs trailing, palms pushing down;
+   *   - descend: feet first, knees folding as if about to land, arms out;
+   *   - dive: a fast vertical drop goes head-first and streamlined;
+   *   - backward: leans back, legs forward, palms pushing ahead.
    */
-  private poseFly(sp: number, vy: number): void {
+  private poseFly(_sp: number, _vy: number): void {
+    const fw = this.mFwd;
+    const sd = this.mSide;
+    const vy = this.mVy;
+    const act = smooth(Math.hypot(fw, sd, vy), 1.5, 10);
+    const wF = smooth(fw, 3, 14);
+    const rest = 1 - wF;
+    const wDive = smooth(-vy, 30, 52) * rest;
+    const W = this.flyW;
+    W[0] = 1 - act;
+    W[1] = wF;
+    W[2] = smooth(Math.abs(sd), 1.5, 12) * rest;
+    W[3] = smooth(vy, 1.5, 12) * rest;
+    W[4] = smooth(-vy, 1.5, 12) * rest * (1 - wDive);
+    W[5] = wDive;
+    W[6] = smooth(-fw, 2, 10) * rest;
+    const T = this.tgt;
+    let sum = 0;
+    for (let k = 0; k < 7; k++) {
+      if (W[k] < 1e-3) continue;
+      sum += W[k];
+      T.fill(0);
+      switch (k) {
+        case 0: this.flyHover(); break;
+        case 1: this.flyForward(Math.max(fw, 0), vy); break;
+        case 2: this.flyStrafe(sd >= 0 ? 1 : -1, smooth(Math.abs(sd), 1.5, 22)); break;
+        case 3: this.flyClimb(); break;
+        case 4: this.flyDescend(smooth(-vy, 4, 26)); break;
+        case 5: this.flyDive(); break;
+        default: this.flyBack(); break;
+      }
+      this.flyBuf[k].set(T);
+    }
+    T.fill(0);
+    if (sum < 1e-3) {
+      this.flyHover();
+      return;
+    }
+    for (let k = 0; k < 7; k++) {
+      if (W[k] < 1e-3) continue;
+      const w = W[k] / sum;
+      const B = this.flyBuf[k];
+      for (let i = 0; i < NB * 3; i++) T[i] += B[i] * w;
+    }
+    // hover bob, fading out as the hero gets moving
+    this.tgtP.y = 0.03 * Math.sin(this.at * 2.2) * (1 - act);
+  }
+
+  private get jetHero(): boolean {
+    return this.heroId === "aegis" || this.heroId === "blaze";
+  }
+
+  private flyHover(): void {
+    const t = this.at;
+    // small, uncorrelated corrections: a hovering body is never perfectly still
+    const n1 = Math.sin(t * 1.35);
+    const n2 = Math.sin(t * 0.9 + 1.3) * 0.6 + Math.sin(t * 2.1 + 0.4) * 0.4;
+    const n3 = Math.sin(t * 1.7 + 2.2);
+    this.S(PEL, -0.06 + 0.02 * n2);
+    this.S(SPN, 0.02 * n3, 0, 0.015 * n2);
+    const sw = 0.09 * n1;
+    this.S(THR, 0.24 + sw, 0, 0.05);
+    this.S(THL, 0.1 - sw, 0, -0.05);
+    this.S(KNR, -0.6 + 0.1 * Math.sin(t * 1.35 + 0.8));
+    this.S(KNL, -0.3 - 0.1 * Math.sin(t * 1.35 + 0.8));
+    const ft = this.jetHero ? -0.15 : -0.45;
+    this.S(FTR, ft);
+    this.S(FTL, ft);
+    if (this.jetHero) {
+      // repulsor hover: arms down and a little out, palms to the ground, trimming balance
+      this.arm(1, 0.12 + 0.05 * n2, 0.46 + 0.05 * n3, 0.32 + 0.06 * n1, 0, -1.2);
+      this.arm(-1, 0.12 - 0.04 * n3, 0.46 - 0.05 * n2, 0.32 - 0.05 * n1, 0, -1.2);
+    } else {
+      this.arms(0.15 + 0.03 * n2, 0.5 + 0.04 * n3, 0.35, 0, -0.45);
+    }
+  }
+
+  /** Forward cruise / boost dive (the body follows the climb / dive angle), with brake flare. */
+  private flyForward(fw: number, vy: number): void {
     const st = this.style;
-    const tot = Math.hypot(sp, vy);
-    const fast = smooth(tot, 3, 16);
+    const fast = smooth(Math.hypot(fw, vy), 3, 16);
     const hov = 1 - fast;
     const bo = this.boostAmt * fast;
     const brake = clamp(-this.mAcc / 30, 0, 1) * fast * (1 - 0.6 * bo);
     const push = clamp(this.mAcc / 45, 0, 1) * fast;
-    const elev = Math.atan2(vy, Math.max(sp, 0.01));
+    const elev = Math.atan2(vy, Math.max(fw, 0.01));
     const aligned = clamp(-(Math.PI / 2 - elev), -2.7, 0);
     this.S(PEL, lerp(-0.1, aligned * (0.92 + 0.07 * bo), fast) + 0.75 * brake - 0.08 * push);
-    this.tgtP.y = 0.03 * Math.sin(this.at * 2.2) * hov;
-    // legs: dangle + counter-swing (hover) -> trailing (cruise) -> together, straight (boost)
+    // legs: trailing (cruise) -> together, straight (boost); braking swings them forward
     const sw = 0.1 * Math.sin(this.at * 1.35) * hov;
     const spread = 0.04 * hov + 0.035 * fast * (1 - bo);
     this.S(THR, 0.26 * hov + sw - 0.04 * fast + 0.75 * brake, 0, spread);
     this.S(THL, 0.1 * hov - sw - 0.04 * fast + 0.55 * brake, 0, -spread);
-    this.S(KNR, -0.62 * hov + 0.1 * Math.sin(this.at * 1.35 + 0.8) * hov - 0.14 * fast * (1 - bo) - 0.03 * bo - 0.7 * brake);
-    this.S(KNL, -0.3 * hov - 0.1 * Math.sin(this.at * 1.35 + 0.8) * hov - 0.08 * fast * (1 - bo) - 0.03 * bo - 0.45 * brake);
-    const jets = this.heroId === "aegis" || this.heroId === "blaze";
-    const ft = jets ? lerp(-0.2, 0.08, fast) : lerp(-0.45, -0.75, fast);
+    this.S(KNR, -0.62 * hov - 0.14 * fast * (1 - bo) - 0.03 * bo - 0.7 * brake);
+    this.S(KNL, -0.3 * hov - 0.08 * fast * (1 - bo) - 0.03 * bo - 0.45 * brake);
+    const ft = this.jetHero ? lerp(-0.2, 0.08, fast) : lerp(-0.45, -0.75, fast);
     this.S(FTR, ft);
     this.S(FTL, ft);
     this.S(SPN, -0.05 * fast + 0.06 * bo);
     this.S(CHS, 0.05 * bo);
-    // arms: hover pose -> cruise -> boost, per design
     const hx = 0.15;
     const hz = 0.5;
     const he = 0.35;
     if (st.fly === "sides") {
-      // armoured flier: palms down in hover, along the sides (palms back) at speed
+      // armoured flier: palms down when slow, along the sides (palms back) at speed
       this.arms(lerp(lerp(hx, -0.3, fast), -0.42, bo), lerp(lerp(hz, 0.2, fast), 0.13, bo), lerp(lerp(he, 0.05, fast), 0.03, bo), 0, lerp(lerp(-0.5, 0.25, fast), 0.45, bo));
     } else if (st.fly === "forward") {
       this.arms(lerp(lerp(hx, 2.95, fast), 3.08, bo), lerp(lerp(hz, 0.12, fast), 0.05, bo), lerp(lerp(he, 0.05, fast), 0.0, bo));
@@ -1121,6 +1237,105 @@ export class HeroModel {
       T[HAR * 3] = lerp(T[HAR * 3], -0.9, b);
       T[HAL * 3] = lerp(T[HAL * 3], -0.9, b);
     }
+  }
+
+  /** Sideways flight toward `sg` (+1 = right): hips lead, legs trail, the trailing arm pushes. */
+  private flyStrafe(sg: 1 | -1, k: number): void {
+    const lead = sg;
+    const trail = -sg as 1 | -1;
+    this.S(PEL, -0.1 - 0.05 * k);
+    // chest lags behind the hips (the roll itself comes from the bank spring)
+    this.S(SPN, -0.03, 0.05 * sg, 0.1 * sg * (0.5 + 0.5 * k));
+    this.S(CHS, 0, 0.04 * sg, 0.05 * sg);
+    // legs trail away from the motion; the leading knee folds, the trailing leg stays long
+    const tz = -0.2 * sg * (0.6 + 0.4 * k);
+    const leadTh = 0.28 + 0.1 * k;
+    const trailTh = 0.06;
+    this.S(lead > 0 ? THR : THL, leadTh, 0, tz + 0.03 * sg);
+    this.S(trail > 0 ? THR : THL, trailTh, 0, tz - 0.06 * sg);
+    this.S(lead > 0 ? KNR : KNL, -0.75 - 0.15 * k);
+    this.S(trail > 0 ? KNR : KNL, -0.18);
+    const ft = this.jetHero ? -0.1 : -0.5;
+    this.S(FTR, ft);
+    this.S(FTL, ft);
+    if (this.jetHero) {
+      // trailing arm reaches out and down, palm facing away: its repulsor pushes the body sideways
+      this.arm(trail, 0.15, 1.05 + 0.2 * k, 0.08, 0, -1.15);
+      // leading arm tucks in, forearm across the body for balance
+      this.arm(lead, 0.45, 0.18, 1.0, 0.2, -0.2);
+    } else {
+      this.arm(trail, 0.2, 0.95 + 0.2 * k, 0.2, 0, -0.4);
+      this.arm(lead, 0.35, 0.3, 0.7, 0.1, -0.2);
+    }
+  }
+
+  /** Climbing: upright rocket pose, legs trailing, palms push down (or arms point the way). */
+  private flyClimb(): void {
+    const st = this.style;
+    this.S(PEL, 0.06);
+    this.S(SPN, 0.06);
+    this.S(HED, 0.22);
+    this.S(THR, -0.02, 0, 0.04);
+    this.S(THL, -0.1, 0, -0.04);
+    this.S(KNR, -0.42);
+    this.S(KNL, -0.2);
+    const ft = this.jetHero ? 0.05 : -0.6;
+    this.S(FTR, ft);
+    this.S(FTL, ft);
+    if (st.fly === "sides") {
+      // palms down and back, elbows nearly straight: the hand jets lift
+      this.arms(-0.38, 0.32, 0.12, 0, -1.3);
+    } else if (st.fly === "forward") {
+      this.arms(3.0, 0.1, 0.05);
+    } else {
+      this.arm(1, 3.0, 0.08, 0.05);
+      this.arm(-1, -0.35, 0.3, 0.15, 0, -0.9);
+    }
+  }
+
+  /** Controlled descent: feet first, knees folding to land, arms out, body leaning back to brake. */
+  private flyDescend(k: number): void {
+    this.S(PEL, 0.1 + 0.08 * k);
+    this.S(SPN, 0.04);
+    this.S(HED, -0.12 * k);
+    this.S(THR, 0.55 + 0.25 * k, 0, 0.09);
+    this.S(THL, 0.35 + 0.2 * k, 0, -0.09);
+    this.S(KNR, -1.0 - 0.35 * k);
+    this.S(KNL, -0.7 - 0.3 * k);
+    const ft = this.jetHero ? -0.05 : -0.25;
+    this.S(FTR, ft);
+    this.S(FTL, ft);
+    const flap = 0.05 * Math.sin(this.at * 3.1) * k;
+    this.arm(1, 0.3 + flap, 0.75 + 0.3 * k, 0.35, 0, this.jetHero ? -1.0 : -0.5);
+    this.arm(-1, 0.3 - flap, 0.75 + 0.3 * k, 0.35, 0, this.jetHero ? -1.0 : -0.5);
+  }
+
+  /** Fast vertical drop: head-first and streamlined. */
+  private flyDive(): void {
+    const st = this.style;
+    this.S(PEL, -2.72);
+    this.S(SPN, 0.04);
+    this.legs(-0.02, -0.04, 0, this.jetHero ? 0.1 : 0.5);
+    if (st.fly === "sides") this.arms(-0.42, 0.13, 0.03, 0, 0.45);
+    else if (st.fly === "forward") this.arms(3.08, 0.05, 0);
+    else {
+      this.arm(1, 3.08, 0.04, 0);
+      this.arm(-1, -0.4, 0.12, 0.1);
+    }
+  }
+
+  /** Backing away: lean back, legs forward, palms pushing ahead. */
+  private flyBack(): void {
+    this.S(PEL, 0.32);
+    this.S(SPN, 0.05);
+    this.S(HED, -0.15);
+    this.S(THR, 0.45, 0, 0.06);
+    this.S(THL, 0.3, 0, -0.06);
+    this.S(KNR, -0.7);
+    this.S(KNL, -0.5);
+    this.S(FTR, -0.2);
+    this.S(FTL, -0.2);
+    this.arms(1.0, 0.45, 0.3, 0, this.jetHero ? -1.1 : -0.6);
   }
 
   private poseSwing(sp: number, vy: number): void {

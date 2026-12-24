@@ -74,6 +74,16 @@ building, rooftop, the Apex Tower, the bridge and the island fort are solid.
 - **Cars.** All ~280 parked cars are drivable (G). They have suspension, drifting, nitro and
   damage. Ram heroes and machines, and a car that takes too much damage explodes. Wrecks come
   back after 40 seconds.
+- **Traffic.** 24 cars drive the streets on their own: they keep to the right-hand lane, turn at
+  intersections and brake for cars and people in front of them. Crash into them, blow them up or
+  pull out the driver and take the car (G).
+- **Pedestrians.** People walk the sidewalks and cross at corners. Fights and explosions make
+  them run. They can be hurt and killed by any attack or a speeding car; new people show up later
+  out of sight.
+- **The wider world.** The map is 3 km across. Around the city: the snowy Frostpeak mountains,
+  Silver Falls pouring into a river canyon, pine hills and Mirror Lake in the west, the Downs wind
+  farm in the south, and Sunset Beach with the Beacon Point lighthouse on the east coast. Three
+  highways lead out of the city.
 - **Destruction.** Buildings take damage from every attack that hits them. They scorch, crack and
   burn, and collapse into rubble when destroyed (the Apex Tower is indestructible). Collapsed
   buildings are rebuilt after 4 minutes, and damaged ones slowly repair when left alone. The

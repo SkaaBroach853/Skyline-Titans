@@ -28,7 +28,7 @@ import {
   type Slot,
 } from "@st/shared";
 import { ProfileStore, getProfiles } from "../profiles";
-import { AreaState, HeroState, MachineState, MatchState, ProjState, RoomState, VehicleState } from "./schema";
+import { AreaState, CivState, HeroState, MachineState, MatchState, ProjState, RoomState, VehicleState } from "./schema";
 
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const RECONNECT_SECONDS = 20;
@@ -275,6 +275,7 @@ export class TitanRoom extends Room<{ state: RoomState; metadata: RoomMetadata }
     this.state.projs.clear();
     this.state.areas.clear();
     this.state.vehicles.clear();
+    this.state.civs.clear();
     this.state.structures.clear();
     this.state.match.round = round;
     this.state.match.restartIn = 0;
@@ -444,6 +445,26 @@ export class TitanRoom extends Room<{ state: RoomState; metadata: RoomMetadata }
       vs.driver = v.driver;
       vs.wrecked = v.wrecked;
       vs.flipped = v.flipped;
+    }
+
+    // Pedestrians (quantised; only changes produce patches)
+    for (const c of sim.civs) {
+      const key = String(c.id);
+      let cs = s.civs.get(key);
+      if (!cs) {
+        cs = new CivState();
+        s.civs.set(key, cs);
+      }
+      const qx = Math.round(c.x * 10);
+      const qy = Math.round(c.y * 10);
+      const qz = Math.round(c.z * 10);
+      const qyaw = Math.round((((c.yaw / (Math.PI * 2)) % 1) + 1) * 256) & 255;
+      if (cs.x !== qx) cs.x = qx;
+      if (cs.y !== qy) cs.y = qy;
+      if (cs.z !== qz) cs.z = qz;
+      if (cs.yaw !== qyaw) cs.yaw = qyaw;
+      if (cs.st !== c.st) cs.st = c.st;
+      if (cs.kind !== c.kind) cs.kind = c.kind;
     }
 
     // Structures

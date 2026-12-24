@@ -165,7 +165,9 @@ export type SimEvent =
   | { t: "rebuild"; root: number }
   | { t: "car"; car: number; what: "enter" | "exit" | "explode" | "crash" | "ram" | "respawn"; id: string; x: number; y: number; z: number; amount: number }
   /** Car impulse for a human driver (their client simulates the car). */
-  | { t: "carImpulse"; id: string; x: number; y: number; z: number; spin: number };
+  | { t: "carImpulse"; id: string; x: number; y: number; z: number; spin: number }
+  /** A pedestrian was killed (by may be "" for accidents). */
+  | { t: "civ"; id: number; what: "die"; by: string; x: number; y: number; z: number };
 
 export interface ResultPlayer {
   id: string;

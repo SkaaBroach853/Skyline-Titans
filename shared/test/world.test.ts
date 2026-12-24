@@ -126,7 +126,7 @@ test("match cars: enter, drive, exit; blasts wreck cars and they respawn; rammin
   // Blow a parked car up with damage.
   const target = m.vehicles[40];
   const events: SimEvent[] = [];
-  m.damage(`v${target.id}`, 1000, "B", target.x, target.y, target.z, false);
+  m.damage(`#v${target.id}`, 1000, "B", target.x, target.y, target.z, false);
   events.push(...m.drainEvents());
   assert.equal(target.wrecked, true);
   assert.ok(events.some((e) => e.t === "car" && e.what === "explode" && e.car === target.id));

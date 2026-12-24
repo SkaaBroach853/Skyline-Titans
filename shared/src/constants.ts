@@ -14,7 +14,7 @@ export const NET = {
 
 export const WORLD = {
   /** Playable area is [-HALF, HALF] on X and Z. */
-  HALF: 690,
+  HALF: 1500,
   /** City core extent: streets and buildings inside [-CITY, CITY]. */
   CITY: 480,
   /** Distance between street centre lines. */

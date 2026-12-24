@@ -11,7 +11,7 @@ import { STATION, WORLD } from "@st/shared";
 /** Planet radius used for the horizon dip / far-terrain curvature illusion (m). */
 export const PLANET_R = 100000;
 /** Radius (from the world origin) where the far terrain starts bending down. */
-export const CURVE_START = 1850;
+export const CURVE_START = 3400; // >= terrain-extent corner (2400 * sqrt 2): the flat terrain square never bends
 
 const f = (v: number) => v.toFixed(2);
 
@@ -795,10 +795,32 @@ vec3 stNatural(vec3 wp, vec3 n, float parkMode, out float rough) {
     float dn = lodFar ? 0.12 + 0.75 * stNoise(wp.xz * 0.045 + 3.0) : stFbm(wp.xz * 0.045 + 3.0);
     col = mix(col, dirt, smoothstep(0.58, 0.78, dn) * 0.7);
     vec3 rock = vec3(0.25, 0.23, 0.21) * (0.75 + 0.5 * stNoise(wp.xz * 0.2 + h * 0.1));
+    // Layered strata on cliffs and canyon walls.
+    float strata = lodFar ? 0.5 : stNoise(vec2(h * 0.32 + n1 * 4.0, (wp.x + wp.z) * 0.004));
+    rock *= 0.8 + 0.4 * strata;
     col = mix(col, rock, smoothstep(0.14, 0.32, slope));
     col = mix(col, rock * 1.1, smoothstep(85.0, 140.0, h + n1 * 30.0) * 0.4);
+    // Alpine zone: tawny grass, then scree and bare rock with altitude.
+    float alt = h + n1 * 45.0;
+    vec3 alpine = vec3(0.12, 0.105, 0.05) * (0.85 + 0.3 * n2);
+    col = mix(col, alpine, smoothstep(160.0, 250.0, alt) * (1.0 - smoothstep(0.3, 0.5, slope)) * 0.85);
+    col = mix(col, rock * 1.15, smoothstep(250.0, 340.0, alt) * 0.7);
   }
   rough = 0.95;
+  if (parkMode < 0.5) {
+    // Snow: lower on faces turned away from the sun, never on cliffs.
+    float shadeFace = dot(normalize(n.xz + vec2(1e-4)), -normalize(uSunDir.xz)) * (1.0 - n.y);
+    float line = 350.0 - shadeFace * 140.0 + (n2 - 0.5) * 60.0 + n1 * 50.0;
+    float snow = smoothstep(line, line + 45.0, h) * (1.0 - smoothstep(0.45, 0.68, slope));
+    vec3 snowCol = vec3(0.8, 0.83, 0.88) * (0.92 + 0.1 * n2);
+    col = mix(col, snowCol, snow);
+    rough = mix(rough, 0.55, snow);
+    // Sunset Beach: wide dry sand berm and dunes behind the waterline.
+    float beach = wp.z < 0.0 ? smoothstep(640.0, 780.0, wp.x) * (1.0 - smoothstep(1250.0, 1500.0, -wp.z)) : 0.0;
+    float dune = 1.0 - smoothstep(3.2 + n2 * 2.5, 7.0 + n2 * 3.0, h);
+    vec3 dry = vec3(0.55, 0.47, 0.32) * (0.88 + 0.22 * n2);
+    col = mix(col, dry, beach * dune * (1.0 - smoothstep(0.2, 0.36, slope)));
+  }
   // Sandy shore band around the waterline and darker wet/underwater ground.
   float wl = ${f(WORLD.WATER_Y)};
   vec3 sand = vec3(0.36, 0.30, 0.20) * (0.9 + 0.2 * n2);

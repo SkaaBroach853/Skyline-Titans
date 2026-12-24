@@ -6,9 +6,13 @@
 //   - Central Park with a lake, harbor and piers on the east side, a
 //     suspension bridge out to Fort Island, and hills on the other edges.
 import { WORLD } from "../constants";
-import { Noise2D, Rng, clamp, smoothstep } from "../math";
+import { Rng, clamp, smoothstep } from "../math";
+import { LIGHTHOUSE, OBSERVATORY, SEA_X, bayDist, outerGround, roadAt, ROAD_HALF, seaFloor, turbineSites } from "./regions";
 
-export type BoxKind = "building" | "setback" | "bridge" | "pylon" | "pier" | "step" | "wall" | "station";
+export * from "./regions";
+
+/** "solid" = invisible collider for a landmark that the client draws with its own mesh. */
+export type BoxKind = "building" | "setback" | "bridge" | "pylon" | "pier" | "step" | "wall" | "station" | "solid";
 
 export interface Box {
   id: number;
@@ -71,14 +75,16 @@ export interface LaunchPad {
 export const STATION = { x: 60, y: 2400, z: 60 } as const;
 const PARK_PAD = { x: 110, z: 30 };
 
-const noise = new Noise2D(WORLD.SEED);
-
 const LAKE = { x: 200, z: 120, rx: 72, rz: 48 };
 const ISLAND = { x: 628, z: -160, r: 52 };
 const PARK = { minX: 80 + 9, maxX: 320 - 9, minZ: 0 + 9, maxZ: 240 - 9 };
-const SEA_X = 505;
+/** The hill forest ring was laid out for the original 690 m world: keep it identical. */
+const HILL_RING_HALF = 690;
 
-/** Terrain height (ignores buildings). Flat city, lake, sea, island, hills. */
+/**
+ * Terrain height (ignores buildings). Flat city with the park lake, the
+ * harbor bay with Fort Island, and the outer regions (see regions.ts).
+ */
 export function groundHeight(x: number, z: number): number {
   let h = 0;
   // Lake in Central Park
@@ -86,21 +92,19 @@ export function groundHeight(x: number, z: number): number {
   const lz = (z - LAKE.z) / LAKE.rz;
   const ld = lx * lx + lz * lz;
   if (ld < 1.6) h = -5.5 * smoothstep(1.6, 0.55, ld);
-  // Harbor / sea to the east, with Fort Island
+  // Harbor / bay to the east, with Fort Island
   if (x > SEA_X - 10) {
-    const sea = -8 * smoothstep(SEA_X, SEA_X + 40, x);
-    const di = Math.hypot(x - ISLAND.x, z - ISLAND.z);
-    const isl = di < ISLAND.r + 30 ? -8 + 12 * smoothstep(ISLAND.r + 30, ISLAND.r - 10, di) : -8;
-    h = Math.min(h, Math.max(sea, isl));
+    const s = bayDist(x, z);
+    if (s > -10) {
+      const sea = seaFloor(x, z, s);
+      const di = Math.hypot(x - ISLAND.x, z - ISLAND.z);
+      const isl = di < ISLAND.r + 30 ? -8 + 12 * smoothstep(ISLAND.r + 30, ISLAND.r - 10, di) : -8;
+      h = Math.min(h, Math.max(sea, isl));
+    }
   }
-  // Hills on the west, north and south edges
-  const m = Math.max(-x, Math.abs(z));
-  if (m > 500) {
-    const n = noise.fbm(x * 0.006, z * 0.006, 4);
-    const hill = smoothstep(500, 690, m) * (48 + 34 * n) + smoothstep(640, 700, m) * 30;
-    h = Math.max(h, hill);
-  }
-  return h;
+  // Everything beyond the city square: hills, mountains, beach, roads.
+  const o = outerGround(x, z);
+  return o !== null ? o : h;
 }
 
 export function isWater(x: number, z: number) {
@@ -238,8 +242,8 @@ export function generateCity(): CityLayout {
   }
   // Hill forest
   for (let k = 0; k < 900; k++) {
-    const x = prng.range(-WORLD.HALF, WORLD.HALF);
-    const z = prng.range(-WORLD.HALF, WORLD.HALF);
+    const x = prng.range(-HILL_RING_HALF, HILL_RING_HALF);
+    const z = prng.range(-HILL_RING_HALF, HILL_RING_HALF);
     if (Math.max(-x, Math.abs(z)) < 520 || x > SEA_X - 20) continue;
     trees.push({ x, z, y: groundHeight(x, z), r: prng.range(0, Math.PI * 2), s: prng.range(0.9, 1.8) });
   }
@@ -317,10 +321,22 @@ export function generateCity(): CityLayout {
     spawns.push({ x: (b.minX + b.maxX) / 2, y: b.maxY, z: (b.minZ + b.maxZ) / 2 });
   }
 
+  // Outer-world landmarks (appended last: existing box ids never change).
+  addLandmarkBoxes(add);
+
+  // Ring trees that a road or the river canyon now runs through are dropped
+  // (after all random draws, so nothing else in the layout moves).
+  const keptTrees = trees.filter((t) => {
+    const r = roadAt(t.x, t.z);
+    if (r && r.d < ROAD_HALF + 5) return false;
+    return groundHeight(t.x, t.z) > WORLD.WATER_Y + 0.6;
+  });
+  for (const t of keptTrees) t.y = groundHeight(t.x, t.z);
+
   return {
     boxes,
     streets,
-    trees,
+    trees: keptTrees,
     lamps,
     cars,
     spawns,
@@ -332,6 +348,25 @@ export function generateCity(): CityLayout {
     station: { ...STATION },
     pads: launchPads(apex, boxes),
   };
+}
+
+type AddBox = (minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, kind: BoxKind, style: number) => void;
+
+/** Colliders for the outer-world landmarks (the client draws the real shapes). */
+function addLandmarkBoxes(add: AddBox) {
+  const L = LIGHTHOUSE;
+  const ly = groundHeight(L.x, L.z);
+  const lr = L.r * 0.78; // square collider inside the round tower
+  add(L.x - lr, ly - 2, L.z - lr, L.x + lr, ly + L.h, L.z + lr, "solid", 0); // lighthouse tower
+  add(L.x - 5.5, ly - 2, L.z - 5.5, L.x + 5.5, ly + 3, L.z + 5.5, "solid", 0); // keeper's plinth
+  for (const t of turbineSites()) {
+    const y = groundHeight(t.x, t.z);
+    add(t.x - 1.6, y - 2, t.z - 1.6, t.x + 1.6, y + 80, t.z + 1.6, "solid", 1); // turbine tower
+  }
+  const O = OBSERVATORY;
+  const oy = groundHeight(O.x, O.z);
+  add(O.x - O.r * 0.8, oy - 3, O.z - O.r * 0.8, O.x + O.r * 0.8, oy + 9, O.z + O.r * 0.8, "solid", 2); // drum
+  add(O.x - O.r * 0.68, oy + 9, O.z - O.r * 0.68, O.x + O.r * 0.68, oy + 15, O.z + O.r * 0.68, "solid", 2); // dome
 }
 
 function launchPads(apex: { x: number; z: number }, boxes: Box[]): LaunchPad[] {
