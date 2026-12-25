@@ -33,6 +33,7 @@ import {
   newVehicleBody,
   padAt,
   fleetColors,
+  forwardSpeed,
   CIV,
   restoreBoxes,
   stepBody,
@@ -63,6 +64,7 @@ import { applyProfile, type NetRoom } from "../net/api";
 import { audio } from "../systems/audio";
 import { getSettings } from "../systems/settings";
 import { VehicleFleet } from "../vehicles/VehicleFleet";
+import { SIGNAL_CLOCK } from "../world/street";
 import { Input } from "./Input";
 
 // ---------------------------------------------------------------------------
@@ -190,6 +192,7 @@ interface EnvExtras {
   restoreStructure?(root: number): void;
   resetStructures?(): void;
   addScorch?(x: number, y: number, z: number, nx: number, ny: number, nz: number, size: number): void;
+  cloudTouch?(key: object, x: number, y: number, z: number, vx: number, vy: number, vz: number, dt: number): number;
 }
 
 type Mount = "chest" | "wristL" | "wristR" | "podL" | "podR" | "back";
@@ -343,6 +346,8 @@ export class Game {
   private car: VehicleBody | null = null;
   private carId = -1;
   private carSteerVis = 0;
+  /** Smoothed copy of the server match clock (drives the traffic lights). */
+  private sigClock = -1;
   private lookIdle = 0;
   private fleet: VehicleFleet;
   private crowd: Crowd;
@@ -351,6 +356,8 @@ export class Game {
   private structKnown = new Map<number, number>();
   private structSynced = false;
   private envRef: EnvExtras | null = null;
+  /** Per hero (this = local player, RemoteHero objects): cloud density last frame + wake timer. */
+  private cloudState = new WeakMap<object, { d: number; t: number }>();
   private castAt = 0;
   private facing = 0;
   private poseT = 0;
@@ -448,11 +455,15 @@ export class Game {
           this.camPitch = -0.1;
         },
         nearestCar: () => {
-          let best: { x: number; z: number; d: number } | null = null;
+          // prefer a parked car we can walk straight to
+          let best: { x: number; z: number; d: number; clear: boolean } | null = null;
+          const b = this.body;
           this.state?.vehicles.forEach((v) => {
-            if (v.wrecked || v.driver) return;
-            const d = Math.hypot(v.x - this.body.x, v.z - this.body.z);
-            if (!best || d < best.d) best = { x: v.x, z: v.z, d };
+            if (v.wrecked || v.driver || v.speed > 0.5) return;
+            const d = Math.hypot(v.x - b.x, v.z - b.z);
+            const clear = Math.abs(v.y - b.y) < 2 && !this.world.segmentBlocked({ x: b.x, y: b.y + 1, z: b.z }, { x: v.x, y: v.y + 1, z: v.z });
+            const score = d + (clear ? 0 : 1000);
+            if (!best || score < best.d + (best.clear ? 0 : 1000)) best = { x: v.x, z: v.z, d, clear };
           });
           return best;
         },
@@ -557,6 +568,14 @@ export class Game {
       this.round = st.match.round;
       this.hud.draft.result = null;
     }
+
+    // Traffic lights follow the server's match clock, so they match what the
+    // traffic AI obeys; run it locally between patches and ease towards it.
+    const el = st.match.elapsed;
+    if (st.match.phase !== "ended") this.sigClock += dt;
+    if (this.sigClock < 0 || Math.abs(this.sigClock - el) > 0.75) this.sigClock = el;
+    else this.sigClock += (el - this.sigClock) * Math.min(1, dt * 0.8);
+    SIGNAL_CLOCK.value = this.sigClock;
 
     this.syncStructures(st);
     if (me) this.syncLocal(me, dt, time);
@@ -678,8 +697,10 @@ export class Game {
     if (Math.abs(inp.mouseDx) + Math.abs(inp.mouseDy) > 0.5) this.lookIdle = 0;
     else this.lookIdle += dt;
     // Driving: the chase camera swings back behind the car when the mouse is idle.
-    if (this.car && this.lookIdle > 0.8 && Math.hypot(this.car.vx, this.car.vz) > 3) {
-      this.camYaw = dampAngle(this.camYaw, this.car.yaw, 1 - Math.exp(-2.5 * dt));
+    if (this.car && this.lookIdle > 0.5 && Math.hypot(this.car.vx, this.car.vz) > 3) {
+      // swing the chase camera in behind the car (heading of travel when reversing too)
+      const back = forwardSpeed(this.car) < -1;
+      this.camYaw = dampAngle(this.camYaw, this.car.yaw + (back ? Math.PI : 0), 1 - Math.exp(-3.5 * dt));
       this.camPitch += (-0.16 - this.camPitch) * (1 - Math.exp(-2 * dt));
     }
     this.camPitch -= inp.mouseDy * sens * (s.invertY ? -1 : 1);
@@ -847,7 +868,32 @@ export class Game {
   }
 
   /** Pressure rings above SONIC_RING m/s and a boom when breaking SONIC_BOOM. */
+  /**
+   * Flying through clouds: the environment carves a tunnel; here the hero
+   * throws a bow wave of cloud on the way in, trails vapour while inside and
+   * drags a plume of torn cloud out with it.
+   */
+  private cloudFly(key: object, x: number, y: number, z: number, vx: number, vy: number, vz: number, dt: number) {
+    const touch = this.env?.cloudTouch;
+    if (!touch || y < 300) return;
+    const cam = this.engine.camera.position;
+    if (key !== this && (x - cam.x) ** 2 + (y - cam.y) ** 2 + (z - cam.z) ** 2 > 900 * 900) return;
+    const d = touch.call(this.env, key, x, y, z, vx, vy, vz, dt);
+    let st = this.cloudState.get(key);
+    if (!st) this.cloudState.set(key, (st = { d: 0, t: 0 }));
+    const sp = Math.hypot(vx, vy, vz);
+    if (d > 0.22 && st.d <= 0.22 && sp > 25) this.effects.cloudBurst(x, y, z, vx, vy, vz, false, sp / 90);
+    else if (d < 0.12 && st.d >= 0.12 && sp > 25) this.effects.cloudBurst(x, y, z, vx, vy, vz, true, sp / 90);
+    st.t -= dt;
+    if (d > 0.12 && sp > 18 && st.t <= 0) {
+      st.t = 0.035;
+      this.effects.cloudWake(x, y, z, vx, vy, vz, d);
+    }
+    st.d = d;
+  }
+
   private sonic(x: number, y: number, z: number, vx: number, vy: number, vz: number, flying: boolean, dt: number, local: boolean, r?: RemoteHero) {
+    if (flying) this.cloudFly(local ? this : (r ?? this), x, y, z, vx, vy, vz, dt);
     const sp = Math.hypot(vx, vy, vz);
     let armed = local ? this.boomArmed : (r?.boomArmed ?? true);
     let ringT = (local ? this.ringT : (r?.ringT ?? 0)) - dt;
@@ -936,6 +982,9 @@ export class Game {
       nitro: inp.held("sprint"),
     };
     const r = stepVehicle(car, di, this.world, dt);
+    // other cars are solid: the physics step only knows the city, so push our
+    // car out of any car it drives into (the server handles the other car)
+    r.crash = Math.max(r.crash, this.carVsCars(car));
     if (r.crash > 7) {
       audio.play("crash", null, Math.min(1, r.crash / 25));
       this.shake = Math.max(this.shake, Math.min(0.7, r.crash / 40));
@@ -970,6 +1019,58 @@ export class Game {
       this.effects.burst(bx, car.y + 0.5, bz, 0x6ec8ff, 2, 3, 0.25, 0.5);
     }
     this.carSteerVis = di.steer;
+  }
+
+  /** Separate the local car from the other cars; returns the impact speed (m/s). */
+  private carVsCars(car: VehicleBody): number {
+    const st = this.state;
+    if (!st) return 0;
+    let hit = 0;
+    const fx = -Math.sin(car.yaw) * 1.4;
+    const fz = -Math.cos(car.yaw) * 1.4;
+    for (const [i, r] of this.cars) {
+      if (i === this.carId) continue;
+      const v = st.vehicles.get(String(i));
+      if (!v) continue;
+      const o = r.pos;
+      if (Math.abs(o.x - car.x) > 6 || Math.abs(o.z - car.z) > 6 || Math.abs(o.y - car.y) > 1.6) continue;
+      const ox = -Math.sin(r.yaw) * 1.4;
+      const oz = -Math.cos(r.yaw) * 1.4;
+      // closest pair of the three circles along each car (nose, middle, tail)
+      let best = Infinity;
+      let nx = 0;
+      let nz = 0;
+      for (let a = -1; a <= 1; a++) {
+        const ax = car.x + fx * a;
+        const az = car.z + fz * a;
+        for (let c = -1; c <= 1; c++) {
+          const dx = ax - (o.x + ox * c);
+          const dz = az - (o.z + oz * c);
+          const d = Math.hypot(dx, dz);
+          if (d < best) {
+            best = d;
+            nx = d > 1e-4 ? dx / d : 1;
+            nz = d > 1e-4 ? dz / d : 0;
+          }
+        }
+      }
+      const R = 2.1;
+      if (best >= R) continue;
+      car.x += nx * (R - best);
+      car.z += nz * (R - best);
+      // bounce off: equal masses, a little restitution
+      const ovx = -Math.sin(r.yaw) * r.speed;
+      const ovz = -Math.cos(r.yaw) * r.speed;
+      const vn = (car.vx - ovx) * nx + (car.vz - ovz) * nz;
+      if (vn < 0) {
+        const j = -vn * 0.6;
+        car.vx += nx * j;
+        car.vz += nz * j;
+        car.yawRate += (nx * fz - nz * fx) * vn * 0.02;
+        hit = Math.max(hit, -vn);
+      }
+    }
+    return hit;
   }
 
   private pose() {
@@ -1710,6 +1811,10 @@ export class Game {
           } else if (e.what === "crash" || e.what === "ram") {
             if (e.id !== this.myId || e.what === "ram") audio.play("crash", pos, Math.min(1, 0.3 + e.amount / 30));
             this.effects.impact(e.x, e.y + 0.6, e.z, 0xffd9a0, e.amount > 15);
+          } else if (e.what === "flood") {
+            this.effects.splash(e.x, WORLD.WATER_Y, e.z, 1.4);
+            this.env?.splash?.(e.x, e.z, 1.4);
+            audio.play("splash", pos, 0.7);
           } else if (e.what === "respawn") {
             this.effects.ring(e.x, e.y + 0.2, e.z, 0x7ee0ff, 3, 30, 0.6);
           }

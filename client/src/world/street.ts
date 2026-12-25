@@ -13,7 +13,7 @@
 // included) and chunks farther than a quality-dependent distance are hidden: the
 // props are sub-pixel from there anyway.
 import * as THREE from "three";
-import { Rng, WORLD, groundHeight, type CityLayout } from "@st/shared";
+import { Rng, SIGNAL, WORLD, groundHeight, hasSignal, type CityLayout } from "@st/shared";
 import { patchFog, type AtmoUniforms } from "./shaders";
 
 type Q = "low" | "medium" | "high";
@@ -38,6 +38,9 @@ function proto(g: THREE.BufferGeometry): Proto {
 const lin = (r: number, g: number, b: number) => new THREE.Color().setRGB(r, g, b, THREE.LinearSRGBColorSpace);
 
 const NO_SIG: [number, number] = [-1, 0];
+
+/** Synced match clock (s) that drives the traffic lights; the game sets it every frame. */
+export const SIGNAL_CLOCK = { value: 0 };
 
 /** Growable world-space geometry with colours (and the signal attribute). */
 class Acc {
@@ -162,7 +165,8 @@ export class StreetDetail {
     for (const X of streets) {
       for (const Z of streets) {
         if (!okGround(X, Z)) continue;
-        const signals = Math.max(Math.abs(X), Math.abs(Z)) <= 320;
+        // same rule the traffic AI uses (shared/src/sim/traffic.ts)
+        const signals = hasSignal(X, Z);
         for (let k = 0; k < 4; k++) {
           const th = (k * Math.PI) / 2;
           const c = Math.cos(th);
@@ -318,23 +322,24 @@ export class StreetDetail {
     // told apart by aSig (slot 0-2 = red/amber/green, -1 = not a lamp).
     const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.62, metalness: 0.25 });
     mat.onBeforeCompile = (shader) => {
-      shader.uniforms.uTime = atmo.uTime;
+      shader.uniforms.uSigT = SIGNAL_CLOCK;
       shader.vertexShader = shader.vertexShader
-        .replace("#include <common>", "#include <common>\nattribute vec2 aSig;\nuniform float uTime;\nvarying vec3 vStSig;")
+        .replace("#include <common>", "#include <common>\nattribute vec2 aSig;\nuniform float uSigT;\nvarying vec3 vStSig;")
         .replace(
           "#include <begin_vertex>",
           `#include <begin_vertex>
           vStSig = vec3(0.0);
           if (aSig.x > -0.5) {
-            // Signal phase per intersection (from the world position of the head).
+            // Signal phase per intersection: the same formula as signalState()
+            // in shared/src/sim/traffic.ts, driven by the synced match clock.
             vec2 cell = floor((position.xz + 40.0) / 80.0);
-            float ph = fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453);
-            float t = fract(uTime / 28.0 + ph);
+            float ph = fract(cell.x * 0.618034 + cell.y * 0.414214);
+            float t = fract(uSigT / ${SIGNAL.PERIOD.toFixed(1)} + ph);
             float sph = aSig.y > 0.5 ? t : fract(t + 0.5);
             float slot = aSig.x;
-            float on = slot < 0.5 ? step(0.5, sph)
-                     : slot < 1.5 ? step(0.42, sph) * (1.0 - step(0.5, sph))
-                     : 1.0 - step(0.42, sph);
+            float on = slot < 0.5 ? step(${SIGNAL.AMBER.toFixed(3)}, sph)
+                     : slot < 1.5 ? step(${SIGNAL.GREEN.toFixed(3)}, sph) * (1.0 - step(${SIGNAL.AMBER.toFixed(3)}, sph))
+                     : 1.0 - step(${SIGNAL.GREEN.toFixed(3)}, sph);
             vec3 c = slot < 0.5 ? vec3(6.0, 0.15, 0.05) : slot < 1.5 ? vec3(6.0, 2.3, 0.12) : vec3(0.2, 5.0, 2.3);
             vStSig = c * mix(0.01, 1.0, on);
           }`,

@@ -6,6 +6,7 @@
 import * as THREE from "three";
 import { mergeGeometries, mergeVertices } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { fallbackEnv } from "./env";
+import { addRim } from "../engine/rim";
 import { type Geo, type TF, xf } from "./geom";
 
 export type MatKey = "suit" | "metal" | "clear" | "glow" | "glow2" | "team";
@@ -238,5 +239,5 @@ export function makeMat(key: MatKey, spec: MatSpec = {}): THREE.MeshStandardMate
     m.transparent = true;
     m.opacity = spec.opacity ?? 0.78;
   }
-  return m;
+  return addRim(m, key === "clear" ? 0.16 : key === "metal" ? 0.34 : 0.28);
 }

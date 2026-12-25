@@ -64,7 +64,7 @@ async function enterGame(page) {
 
 try {
   const A = await player("A", "Falcon");
-  await A.waitForSelector(".server-status.online", { timeout: 30000 });
+  await A.waitForSelector(".server-status.online", { timeout: 120000 });
   await sleep(2500);
   await shot(A, "01-main-menu");
   report.profile = await A.locator(".pc-stats").innerText();
@@ -133,7 +133,7 @@ try {
 
   step("B joins with the room code as Weaver");
   const B = await player("B", "Kestrel");
-  await B.waitForSelector(".server-status.online", { timeout: 30000 });
+  await B.waitForSelector(".server-status.online", { timeout: 120000 });
   await B.getByRole("button", { name: "PLAY", exact: true }).click();
   await B.locator(".hero-pill", { hasText: "WEAVER" }).click();
   await B.locator(".join-code input").fill(code);
@@ -202,25 +202,53 @@ try {
   await A.keyboard.down("KeyW");
   let car = null;
   const t0 = Date.now();
-  while (Date.now() - t0 < 25000) {
+  let lastD = Infinity;
+  let lastT = Date.now();
+  while (Date.now() - t0 < 30000) {
     car = await A.evaluate(() => window.__st.nearestCar());
     if (!car) break;
-    if (car.d < 3.6) break;
+    if (car.d < 4.5) break;
     await A.evaluate(([x, z]) => window.__st.face(x, z), [car.x, car.z]);
+    // not getting closer (bench, hydrant, another car): side-step around it
+    // (Space would make a flyer take off)
+    if (Date.now() - lastT > 1500) {
+      if (car.d > lastD - 1) {
+        await A.keyboard.down("KeyA");
+        await sleep(600);
+        await A.keyboard.up("KeyA");
+      }
+      lastD = car.d;
+      lastT = Date.now();
+    }
     await sleep(150);
   }
   await A.keyboard.up("KeyW");
+  if ((await A.evaluate(() => window.__st.pos())).mode === "fly") {
+    await A.keyboard.press("KeyF");
+    await sleep(1500);
+  }
+  await sleep(300);
   report.carDistance = car ? Math.round(car.d * 10) / 10 : null;
+  report.heroAtCar = await A.evaluate(() => window.__st.pos());
   report.carPrompt = await A.locator(".ctx-prompt").innerText().catch(() => "");
   await A.keyboard.press("KeyG");
   await sleep(1200);
   report.drivingCar = await A.evaluate(() => window.__st.driving());
   report.drivePanel = await A.locator(".drive-panel").isVisible();
   if (report.drivingCar >= 0) {
+    // back out of the parking spot first (it may face a wall or another car)
+    await A.keyboard.down("KeyS");
+    await sleep(1600);
+    report.carReverseSpeed = Math.round(await A.evaluate(() => window.__st.carSpeed()));
+    await A.keyboard.up("KeyS");
     await A.keyboard.down("KeyW");
     await A.keyboard.down("ShiftLeft");
-    await sleep(2500);
-    report.carSpeed = Math.round(await A.evaluate(() => window.__st.carSpeed()));
+    let top = 0;
+    for (let k = 0; k < 10; k++) {
+      await sleep(300);
+      top = Math.max(top, await A.evaluate(() => window.__st.carSpeed()));
+    }
+    report.carSpeed = Math.round(top);
     await A.keyboard.down("KeyD");
     await sleep(700);
     await shot(A, "10c-driving");

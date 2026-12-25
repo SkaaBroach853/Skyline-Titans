@@ -21,6 +21,7 @@ import {
   beachK,
   getRoads,
   groundHeight,
+  onDistrict,
   roadAt,
   smoothstep,
   turbineSites,
@@ -365,7 +366,7 @@ export function buildWilds(quality: Quality, atmo: AtmoUniforms): THREE.Object3D
     if (slopeAt(x, z, h) > 0.85) continue;
     const r = roadAt(x, z);
     if (r && r.d < ROAD_HALF + 6) continue;
-    if (nearLandmark(x, z, sites)) continue;
+    if (nearLandmark(x, z, sites) || onDistrict(x, z, 14)) continue;
     const k = rng.next();
     const s = (0.65 + rng.next() * 0.7) * (1 - 0.25 * smoothstep(150, line, h));
     pines.push({ x, y: h - 0.35, z, r: rng.range(0, Math.PI * 2), s, c: lin(0.85 + 0.35 * k, 0.85 + 0.3 * k, 0.8 + 0.2 * k) });
@@ -383,7 +384,7 @@ export function buildWilds(quality: Quality, atmo: AtmoUniforms): THREE.Object3D
     if (h < 0.8 || h > 9) continue;
     const r = roadAt(x, z);
     if (r && r.d < ROAD_HALF + 5) continue;
-    if (nearLandmark(x, z, sites)) continue;
+    if (nearLandmark(x, z, sites) || onDistrict(x, z, 10)) continue;
     if (palms.some((p) => Math.hypot(p.x - x, p.z - z) < 6)) continue;
     const k = rng.next();
     palms.push({ x, y: h - 0.2, z, r: rng.range(0, Math.PI * 2), s: 0.85 + rng.next() * 0.45, c: lin(0.9 + 0.2 * k, 0.9 + 0.2 * k, 0.85 + 0.15 * k) });

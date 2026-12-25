@@ -163,7 +163,7 @@ export type SimEvent =
   | { t: "structHit"; root: number; x: number; y: number; z: number; nx: number; ny: number; nz: number; dmg: number }
   | { t: "collapse"; root: number; by: string }
   | { t: "rebuild"; root: number }
-  | { t: "car"; car: number; what: "enter" | "exit" | "explode" | "crash" | "ram" | "respawn"; id: string; x: number; y: number; z: number; amount: number }
+  | { t: "car"; car: number; what: "enter" | "exit" | "explode" | "flood" | "crash" | "ram" | "respawn"; id: string; x: number; y: number; z: number; amount: number }
   /** Car impulse for a human driver (their client simulates the car). */
   | { t: "carImpulse"; id: string; x: number; y: number; z: number; spin: number }
   /** A pedestrian was killed (by may be "" for accidents). */

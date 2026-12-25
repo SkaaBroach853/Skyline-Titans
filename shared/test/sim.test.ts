@@ -18,6 +18,11 @@ import {
   CIV,
   WORLD,
   fleetColors,
+  SIGNAL,
+  hasSignal,
+  signalState,
+  redLightAhead,
+  newVehicleBody,
 } from "../src/index";
 
 const world = getWorld();
@@ -262,6 +267,72 @@ test("traffic: AI cars drive the streets in their lane without piling up", () =>
     const off = Math.min(...s.map((q) => Math.min(Math.abs(v.body.x - q), Math.abs(v.body.z - q))));
     assert.ok(off < WORLD.STREET / 2 + 1, `car ${v.id} off road by ${off.toFixed(1)}`);
   }
+});
+
+test("traffic lights: cross streets alternate, and a car brakes for red at the stop line", () => {
+  assert.ok(hasSignal(0, 80) || hasSignal(80, 80), "core intersections have lights");
+  assert.ok(!hasSignal(480, 480), "outskirts use stop signs");
+  // the two directions are never green at the same time
+  for (let t = 0; t < SIGNAL.PERIOD; t += 0.5) {
+    const a = signalState(80, 160, t, true);
+    const b = signalState(80, 160, t, false);
+    assert.ok(!(a === 0 && b === 0), `both green at t=${t}`);
+  }
+  // find an intersection and a moment where traffic along Z sees red
+  const X = 80;
+  const Z = 160;
+  assert.ok(hasSignal(X, Z));
+  let t = 0;
+  while (signalState(X, Z, t, false) !== 2) t += 0.25;
+  // a car 40 m before the intersection heading +Z in the right-hand lane
+  const b = newVehicleBody(X - 3.6, 0, Z - 40, Math.PI);
+  const fx = -Math.sin(b.yaw);
+  const fz = -Math.cos(b.yaw);
+  const left = redLightAhead(b, fx, fz, t, 10);
+  assert.ok(Math.abs(left - (40 - SIGNAL.STOP_LINE)) < 0.01, `distance to stop line ${left}`);
+  // a quarter cycle later the cross street has red instead: ours may be green (or amber)
+  let t2 = t;
+  while (signalState(X, Z, t2, false) !== 0) t2 += 0.25;
+  assert.equal(redLightAhead(b, fx, fz, t2, 10), Infinity);
+});
+
+test("traffic lights: the city's traffic stops at red and does not run it", () => {
+  const m = new Match({ mode: "freeroam", difficulty: "medium", seed: 23 }, world);
+  const traffic = m.vehicles.filter((v) => v.traffic);
+  const s = getCity().streets;
+  let waits = 0;
+  let violations = 0;
+  const redSince = new Map<string, number>();
+  for (let i = 0; i < 30 * 120; i++) {
+    m.update(1 / 30);
+    const t = m.match.elapsed;
+    for (const v of traffic) {
+      if (!v.ai || v.wrecked) continue;
+      const b = v.body;
+      const sp = Math.hypot(b.vx, b.vz);
+      const fx = -Math.sin(b.yaw);
+      const fz = -Math.cos(b.yaw);
+      if (sp < 0.5 && redLightAhead(b, fx, fz, t, 0) < 4) waits++;
+      // inside an intersection box while moving into it on a long-red light?
+      if (sp < 2) continue;
+      const alongX = Math.abs(b.vx) > Math.abs(b.vz);
+      for (const X of s) {
+        if (Math.abs(b.x - X) > 7) continue;
+        for (const Z of s) {
+          if (Math.abs(b.z - Z) > 7 || !hasSignal(X, Z)) continue;
+          const key = `${X},${Z},${alongX}`;
+          const st = signalState(X, Z, t, alongX);
+          if (st !== 2) redSince.delete(key);
+          else if (!redSince.has(key)) redSince.set(key, t);
+          // entering on a red that has been showing for 3 s or more is a violation
+          const entering = (alongX ? (X - b.x) * b.vx : (Z - b.z) * b.vz) > 0;
+          if (st === 2 && entering && t - (redSince.get(key) ?? t) > 3) violations++;
+        }
+      }
+    }
+  }
+  assert.ok(waits > 30 * 5, `cars waited at red lights for ${(waits / 30).toFixed(1)} car-seconds`);
+  assert.ok(violations <= 30, `red-light running steps: ${violations}`);
 });
 
 test("traffic: a hero can hijack a moving traffic car", () => {

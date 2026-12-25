@@ -8,8 +8,10 @@
 import { WORLD } from "../constants";
 import { Rng, clamp, smoothstep } from "../math";
 import { LIGHTHOUSE, OBSERVATORY, SEA_X, bayDist, outerGround, roadAt, ROAD_HALF, seaFloor, turbineSites } from "./regions";
+import { buildDistricts, onDistrict, type DistrictLayout } from "./districts";
 
 export * from "./regions";
+export * from "./districts";
 
 /** "solid" = invisible collider for a landmark that the client draws with its own mesh. */
 export type BoxKind = "building" | "setback" | "bridge" | "pylon" | "pier" | "step" | "wall" | "station" | "solid";
@@ -52,6 +54,8 @@ export interface CityLayout {
   /** Orbital station (its boxes have kind "station") and the launch pads that reach it. */
   station: { x: number; y: number; z: number };
   pads: LaunchPad[];
+  /** Northgate, Foundry, Sunset Port, Pinewood Heights and Coast Airfield (boxes from districts.firstBox on). */
+  districts: DistrictLayout;
 }
 
 /**
@@ -323,15 +327,22 @@ export function generateCity(): CityLayout {
 
   // Outer-world landmarks (appended last: existing box ids never change).
   addLandmarkBoxes(add);
+  // Districts on their terraces beyond the city square (appended after the landmarks).
+  const districts = buildDistricts((x0, y0, z0, x1, y1, z1, kind, style) => {
+    add(x0, y0, z0, x1, y1, z1, kind, style);
+    return boxes.length - 1;
+  }, boxes.length);
 
   // Ring trees that a road or the river canyon now runs through are dropped
   // (after all random draws, so nothing else in the layout moves).
   const keptTrees = trees.filter((t) => {
     const r = roadAt(t.x, t.z);
     if (r && r.d < ROAD_HALF + 5) return false;
+    if (onDistrict(t.x, t.z, 8)) return false;
     return groundHeight(t.x, t.z) > WORLD.WATER_Y + 0.6;
   });
   for (const t of keptTrees) t.y = groundHeight(t.x, t.z);
+  for (const t of districts.trees) keptTrees.push({ x: t.x, z: t.z, y: t.y, r: t.r, s: t.s });
 
   return {
     boxes,
@@ -347,6 +358,7 @@ export function generateCity(): CityLayout {
     bridge: { z: bz, x0: bx0, x1: bx1, y: deckY },
     station: { ...STATION },
     pads: launchPads(apex, boxes),
+    districts,
   };
 }
 

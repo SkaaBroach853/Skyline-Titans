@@ -67,6 +67,59 @@ const RIVER_W = 15;
 const RIVER_BANK = 26;
 const RIVER_BED = -4.5;
 
+// ------------------------------------------------------------------ districts
+/**
+ * Built-up districts outside the city square (see districts.ts for what is
+ * built on them). Each one is a graded, perfectly flat terrace at height `y`
+ * inside its rectangle that blends back into the natural land over `margin`
+ * metres. Order matters: districts.ts refers to them by index.
+ */
+export interface DistrictZone {
+  name: string;
+  x0: number;
+  x1: number;
+  z0: number;
+  z1: number;
+  y: number;
+  margin: number;
+}
+
+export const DISTRICT_ZONES: readonly DistrictZone[] = [
+  // North of the city: a satellite high-rise cluster and the arena (street level).
+  { name: "Northgate", x0: -470, x1: 108, z0: 500, z1: 745, y: 0, margin: 110 },
+  // South of the city: warehouses, factories, a tank farm and silos (street level).
+  { name: "Foundry", x0: -470, x1: 200, z0: -745, z1: -500, y: 0, margin: 120 },
+  // The bay's south shore: quay, cranes, a container yard and a moored freighter.
+  { name: "Sunset Port", x0: 470, x1: 790, z0: -660, z1: -501, y: 0, margin: 45 },
+  // A graded hillside terrace in Pinewood: the suburb.
+  { name: "Pinewood Heights", x0: -884, x1: -640, z0: -474, z1: -128, y: 52, margin: 75 },
+  // On the coastal plain behind Sunset Beach: the regional airfield.
+  { name: "Coast Airfield", x0: 822, x1: 1330, z0: -1040, z1: -860, y: 10, margin: 60 },
+];
+
+/** Outside distance from a district rectangle (0 inside). */
+function zoneDist(d: DistrictZone, x: number, z: number): number {
+  const dx = Math.max(d.x0 - x, 0, x - d.x1);
+  const dz = Math.max(d.z0 - z, 0, z - d.z1);
+  return dx === 0 && dz === 0 ? 0 : Math.hypot(dx, dz);
+}
+
+/** The district whose flat terrace contains (x, z), if any. */
+export function districtAt(x: number, z: number, pad = 0): DistrictZone | null {
+  for (const d of DISTRICT_ZONES) if (x >= d.x0 - pad && x <= d.x1 + pad && z >= d.z0 - pad && z <= d.z1 + pad) return d;
+  return null;
+}
+
+/** Grade the land toward each district terrace. */
+function levelDistricts(x: number, z: number, h: number): number {
+  for (const d of DISTRICT_ZONES) {
+    if (x < d.x0 - d.margin || x > d.x1 + d.margin || z < d.z0 - d.margin || z > d.z1 + d.margin) continue;
+    const k = 1 - smoothstep(0, d.margin, zoneDist(d, x, z));
+    if (k > 0) h = lerp(h, d.y, k);
+  }
+  return h;
+}
+
 // ------------------------------------------------------------------ the bay
 /** z of the bay's north shore at x (fjord coast). */
 function bayN(x: number): number {
@@ -229,7 +282,7 @@ function land(x: number, z: number): number {
     const rise = lerp(Math.min(d * 0.25, 4), Math.min(d * 0.045, 2.6), bk) * (1 - smoothstep(w * 0.5, w, d));
     h = rise + h * smoothstep(0, w, d);
   }
-  return h;
+  return levelDistricts(x, z, h);
 }
 
 /** Distance from p to segment ab, and the segment parameter. */
@@ -303,7 +356,16 @@ export interface Road {
 export const ROAD_HALF = 6;
 const ROAD_STEP = 4;
 
-const ROAD_CTRL: { name: string; pts: Pt[] }[] = [
+interface RoadDef {
+  name: string;
+  pts: Pt[];
+  /** Snap the first point onto an earlier road and start at its height (a junction). */
+  joinStart?: boolean;
+  /** Pin the last point to this height (where the road enters a district terrace). */
+  endY?: number;
+}
+
+const ROAD_CTRL: RoadDef[] = [
   {
     name: "West Highway",
     pts: [
@@ -344,6 +406,29 @@ const ROAD_CTRL: { name: string; pts: Pt[] }[] = [
       { x: 1070, z: -810 },
       { x: 1240, z: -815 },
       { x: 1360, z: -790 },
+    ],
+  },
+  // Branch roads (appended: the roads above keep their exact profiles).
+  {
+    name: "Heights Road",
+    joinStart: true,
+    endY: 52,
+    pts: [
+      { x: -724, z: 100 },
+      { x: -730, z: 40 },
+      { x: -742, z: -40 },
+      { x: -756, z: -104 },
+      { x: -764, z: -136 },
+    ],
+  },
+  {
+    name: "Airport Road",
+    joinStart: true,
+    endY: 10,
+    pts: [
+      { x: 1098, z: -806 },
+      { x: 1098, z: -840 },
+      { x: 1098, z: -868 },
     ],
   },
 ];
@@ -393,18 +478,23 @@ function sampleSpline(pts: Pt[]): Pt[] {
 
 const inCity = (x: number, z: number) => Math.max(Math.abs(x), Math.abs(z)) <= 505;
 
-function buildRoad(name: string, ctrl: Pt[]): Road {
+function buildRoad(name: string, ctrl: Pt[], startY?: number, endY?: number): Road {
   const pts = sampleSpline(ctrl);
   const raw = pts.map((p) => (inCity(p.x, p.z) ? 0 : Math.max(0.6, rawOuter(p.x, p.z))));
-  const pinned = pts.map((p) => inCity(p.x, p.z));
-  // Smooth the profile (gentle grades), keep the city end pinned at street level.
+  // Pinned heights: street level in the city, junctions and terrace ends.
+  const pinY: (number | null)[] = pts.map((p) => (inCity(p.x, p.z) ? 0 : null));
+  if (startY !== undefined) pinY[0] = startY;
+  if (endY !== undefined) pinY[pts.length - 1] = endY;
+  const pinned = pinY.map((v) => v !== null);
+  for (let i = 0; i < raw.length; i++) if (pinY[i] !== null) raw[i] = pinY[i]!;
+  // Smooth the profile (gentle grades), keep the pinned points where they are.
   let y = raw.slice();
   const win = 14;
   for (let pass = 0; pass < 4; pass++) {
     const next = y.slice();
     for (let i = 0; i < y.length; i++) {
       if (pinned[i]) {
-        next[i] = 0;
+        next[i] = pinY[i]!;
         continue;
       }
       let sum = 0;
@@ -418,15 +508,16 @@ function buildRoad(name: string, ctrl: Pt[]): Road {
     }
     y = next;
   }
-  // Limit the grade to ~14 % (forward and backward passes).
-  const g = 0.14 * ROAD_STEP;
-  for (let i = 1; i < y.length; i++) if (!pinned[i]) y[i] = clamp(y[i], y[i - 1] - g, y[i - 1] + g);
-  for (let i = y.length - 2; i >= 0; i--) if (!pinned[i]) y[i] = clamp(y[i], y[i + 1] - g, y[i + 1] + g);
+  // Limit the grade to ~14 % (forward and backward passes), over the real
+  // sample spacing (the last segment of a road is usually shorter).
+  const gap = (i: number) => 0.14 * Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z);
+  for (let i = 1; i < y.length; i++) if (!pinned[i]) y[i] = clamp(y[i], y[i - 1] - gap(i), y[i - 1] + gap(i));
+  for (let i = y.length - 2; i >= 0; i--) if (!pinned[i]) y[i] = clamp(y[i], y[i + 1] - gap(i + 1), y[i + 1] + gap(i + 1));
   const samples: RoadSample[] = [];
   let s = 0;
   for (let i = 0; i < pts.length; i++) {
     if (i > 0) s += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z);
-    samples.push({ x: pts[i].x, y: pinned[i] ? 0 : Math.max(0.6, y[i]), z: pts[i].z, s });
+    samples.push({ x: pts[i].x, y: pinned[i] ? pinY[i]! : Math.max(0.6, y[i]), z: pts[i].z, s });
   }
   return { name, samples };
 }
@@ -439,7 +530,29 @@ let segs: Int32Array | null = null;
 
 function ensureRoads() {
   if (roads) return;
-  roads = ROAD_CTRL.map((r) => buildRoad(r.name, r.pts));
+  const built: Road[] = [];
+  for (const def of ROAD_CTRL) {
+    let pts = def.pts;
+    let startY: number | undefined;
+    if (def.joinStart) {
+      // Snap the junction onto the nearest sample of an earlier road.
+      let best: RoadSample | null = null;
+      let bd = Infinity;
+      for (const r of built) for (const q of r.samples) {
+        const d = Math.hypot(q.x - pts[0].x, q.z - pts[0].z);
+        if (d < bd) {
+          bd = d;
+          best = q;
+        }
+      }
+      if (best && bd < 40) {
+        pts = [{ x: best.x, z: best.z }, ...pts.slice(1)];
+        startY = best.y;
+      }
+    }
+    built.push(buildRoad(def.name, pts, startY, def.endY));
+  }
+  roads = built;
   const list: number[] = [];
   const grid = new Map<number, number[]>();
   const reach = ROAD_HALF + 40;

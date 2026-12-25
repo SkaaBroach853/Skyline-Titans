@@ -2,7 +2,7 @@
 // the synced projectile state), hitscan / lightning beams, explosions with
 // flash lights, lingering ability zones, swing lines and channelled beams.
 import * as THREE from "three";
-import { HEROES, getWorld, isHeroId, type HeroId, type Slot } from "@st/shared";
+import { HEROES, WORLD, getWorld, isHeroId, type HeroId, type Slot } from "@st/shared";
 import type { SoundName } from "../systems/audio";
 
 // ---------------------------------------------------------------------------
@@ -715,7 +715,22 @@ class Debris {
       d[o + 6] += d[o + 9] * dt;
       d[o + 7] += d[o + 10] * dt;
       d[o + 8] += d[o + 11] * dt;
-      const gy = this.ground(d[o], d[o + 2]) + d[o + 13] * 0.35;
+      const bed = this.ground(d[o], d[o + 2]);
+      const wy = WORLD.WATER_Y;
+      if (bed < wy - 0.3 && d[o + 1] < wy) {
+        // In water: light chunks (every other one) bob up and drift at the
+        // surface, heavy ones sink slowly through the drag. Spin dies away.
+        if (i & 1) d[o + 4] += (wy + d[o + 13] * 0.15 - d[o + 1]) * 90 * dt + 26 * dt * 0.6;
+        d[o + 4] *= Math.exp(-(i & 1 ? 5 : 8) * dt);
+        const kh = Math.exp(-2.2 * dt);
+        d[o + 3] *= kh;
+        d[o + 5] *= kh;
+        const ks = Math.exp(-3 * dt);
+        d[o + 9] *= ks;
+        d[o + 10] *= ks;
+        d[o + 11] *= ks;
+      }
+      const gy = bed + d[o + 13] * 0.35;
       if (d[o + 1] < gy) {
         d[o + 1] = gy;
         if (d[o + 4] < 0) d[o + 4] *= -0.28;
@@ -1934,6 +1949,57 @@ export class Effects {
         const sp2 = 12 + Math.random() * 10;
         this.mist.emit(x + Math.cos(a) * 3, gy + 0.8 + Math.random(), z + Math.sin(a) * 3, Math.cos(a) * sp2, 0.6 + Math.random() * 1.5, Math.sin(a) * sp2, 3 + Math.random() * 2, 1.6 + Math.random() * 0.8, 0.3 + 0.25 * k, 2.6, 1.4, tmpC);
       }
+    }
+  }
+
+  // ---- flying through clouds -----------------------------------------------
+  /**
+   * Punching into (exit = false) or out of (exit = true) a cloud at speed:
+   * a bow wave of cloud is flung out around the hero; on the way out a plume
+   * of torn cloud is dragged along behind it and slowly evaporates.
+   */
+  cloudBurst(x: number, y: number, z: number, vx: number, vy: number, vz: number, exit: boolean, strength = 1) {
+    const sp = Math.hypot(vx, vy, vz) || 1;
+    const nx = vx / sp;
+    const ny = vy / sp;
+    const nz = vz / sp;
+    basis(nx, ny, nz);
+    const k = Math.min(1.6, Math.max(0.4, strength));
+    const count = Math.round((this.mist.budget < 300 ? 16 : 30) * k);
+    tmpC.setRGB(1.0, 0.97, 0.93);
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const cu = Math.cos(a);
+      const sv = Math.sin(a);
+      const r = 1.5 + Math.random() * (exit ? 7 : 5);
+      // exit: a plume trailing behind; entry: a collar just ahead of the hero
+      const back = exit ? Math.random() * 14 : -Math.random() * 3;
+      const ox = (_bu.x * cu + _bv.x * sv) * r - nx * back;
+      const oy = (_bu.y * cu + _bv.y * sv) * r - ny * back;
+      const oz = (_bu.z * cu + _bv.z * sv) * r - nz * back;
+      const out = (exit ? 3 : 7) + Math.random() * 5;
+      const drag = exit ? 0.35 : 0.15;
+      this.mist.emit(
+        x + ox, y + oy, z + oz,
+        (ox / r) * out + vx * drag, (oy / r) * out + vy * drag, (oz / r) * out + vz * drag,
+        (exit ? 4.5 : 3.2) + Math.random() * 4, (exit ? 2.6 : 1.6) + Math.random() * 1.6, exit ? 0.55 : 0.45, 2.6, 1.2, tmpC,
+      );
+    }
+  }
+
+  /** Inside a cloud at speed (~30x/s): vapour streams peel off the body and hang behind. */
+  cloudWake(x: number, y: number, z: number, vx: number, vy: number, vz: number, density: number) {
+    const sp = Math.hypot(vx, vy, vz) || 1;
+    basis(vx / sp, vy / sp, vz / sp);
+    const n = density > 0.5 ? 3 : 2;
+    tmpC.setRGB(0.98, 0.97, 0.96);
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 0.6 + Math.random() * 1.1;
+      const ox = (_bu.x * Math.cos(a) + _bv.x * Math.sin(a)) * r;
+      const oy = (_bu.y * Math.cos(a) + _bv.y * Math.sin(a)) * r;
+      const oz = (_bu.z * Math.cos(a) + _bv.z * Math.sin(a)) * r;
+      this.mist.emit(x + ox, y + oy, z + oz, ox * 2.2 + vx * 0.08, oy * 2.2 + vy * 0.08, oz * 2.2 + vz * 0.08, 1.4 + Math.random() * 1.4, 0.9 + Math.random() * 0.7, 0.3 + 0.25 * density, 3.2, 2.5, tmpC);
     }
   }
 

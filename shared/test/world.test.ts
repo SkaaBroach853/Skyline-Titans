@@ -15,6 +15,8 @@ import {
   stepBody,
   stepVehicle,
   structureInfo,
+  WORLD,
+  NO_DRIVE,
   type MoveInput,
   type SimEvent,
 } from "../src/index";
@@ -190,4 +192,37 @@ test("aegis power slot: twin lasers channel; heroes without a power slot are den
   assert.ok(b.hp < b.maxHp, "lasers hurt");
   assert.equal(m.cast("B", "power", a.x, a.y + 1.5, a.z), false);
   assert.ok(HEROES.aegis.fly!.boost >= 120, "boost doubled");
+});
+
+test("cars float and bob in water; wrecks flood and sink", () => {
+  const world = new CollisionWorld();
+  const x = 200;
+  const z = 120; // Central Park lake
+  const bed = world.ground(x, z);
+  assert.ok(bed < WORLD.WATER_Y - 2, `lake bed ${bed.toFixed(2)}`);
+  // Dropped in from a height: plunges, bobs back up, settles riding low.
+  const v = newVehicleBody(x, WORLD.WATER_Y + 4, z, 0);
+  v.onGround = false;
+  let minY = Infinity;
+  const ys: number[] = [];
+  for (let i = 0; i < 60 * 12; i++) {
+    stepVehicle(v, NO_DRIVE, world, 1 / 60);
+    minY = Math.min(minY, v.y);
+    if (i >= 60 * 1) ys.push(v.y);
+  }
+  assert.ok(v.inWater, "car is in the water");
+  assert.ok(minY > bed + 0.05, `plunged to the bed (${minY.toFixed(2)})`);
+  const draft = WORLD.WATER_Y - v.y;
+  assert.ok(Math.abs(draft - VEHICLE.FLOAT_DRAFT) < 0.12, `floats at draft ${draft.toFixed(2)} m`);
+  assert.ok(Math.abs(v.vy) < 0.1, `settled (vy ${v.vy.toFixed(2)})`);
+  // It bobbed: the height went back up after the plunge at least once.
+  let rises = 0;
+  for (let i = 1; i < ys.length; i++) if (ys[i] > ys[i - 1] + 1e-4 && ys[i - 1] <= ys[Math.max(0, i - 2)]) rises++;
+  assert.ok(rises >= 2, `bobbed ${rises} times`);
+  // A wreck floods: it sinks slowly to the bed.
+  let t = 0;
+  for (; t < 30 && !v.onGround; t += 1 / 60) stepVehicle(v, NO_DRIVE, world, 1 / 60, true);
+  assert.ok(v.onGround, "wreck reached the lake bed");
+  assert.ok(t > 1.5, `sank slowly (${t.toFixed(1)} s)`);
+  assert.ok(Math.abs(v.y - bed) < 0.6, `rests on the bed (${v.y.toFixed(2)} vs ${bed.toFixed(2)})`);
 });

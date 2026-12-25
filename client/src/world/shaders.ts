@@ -7,6 +7,7 @@
 // moire on far facades.
 import * as THREE from "three";
 import { STATION, WORLD } from "@st/shared";
+import { bindCloudShadow } from "./cloudShadow";
 
 /** Planet radius used for the horizon dip / far-terrain curvature illusion (m). */
 export const PLANET_R = 100000;
@@ -122,9 +123,11 @@ vec3 stSky(vec3 d, float envMode, float alt) {
   col = mix(col, uZenith, smoothstep(0.18, 0.85, yy));
   float sd = max(dot(d, uSunDir), 0.0);
   float hz = 1.0 - smoothstep(0.0, 0.5, yy);
-  // Warm broad glow around the low sun, strongest along the horizon.
-  col += vec3(0.95, 0.45, 0.16) * pow(sd, 5.0) * (0.12 + 0.38 * hz);
-  col += vec3(1.0, 0.72, 0.42) * pow(sd, 40.0) * 0.55;
+  // Mie forward scattering: a bright, slightly warm aureole around the sun
+  // that leaves the sky blue a few degrees away (no milky white veil); it is
+  // warmer and broader toward the horizon.
+  col += vec3(0.95, 0.5, 0.2) * pow(sd, 6.0) * (0.04 + 0.3 * hz);
+  col += vec3(1.0, 0.86, 0.68) * (pow(sd, 24.0) * 0.16 + pow(sd, 90.0) * 0.3);
   if (sp > 0.0) {
     // Thin atmosphere: deep indigo overhead, a bright limb hugging the horizon.
     float w = mix(0.32, 0.045, sp);
@@ -201,6 +204,74 @@ vec3 stSwell(vec2 p, float t, float amp, out vec2 slope) {
   stGw(p, t, amp, vec2(-0.2873, 0.9578), 13.0, 0.20, 0.50, d, slope);
   stGw(p, t, amp, vec2(0.9950, 0.0995), 7.5, 0.10, 0.55, d, slope);
   return d;
+}
+// Per-pixel Gerstner evaluation for shading: slope (dh/dxz) of the swell plus
+// the Jacobian of the horizontal displacement. J = det(I + dD/dx) drops toward
+// zero where the surface is squeezed together (crests about to fold): that is
+// where whitecaps form. S = wave steepness (sum < 1 so the surface never
+// self-intersects); sea = sea-state scale 0..1 (calm lakes never fold).
+void stGwJ(vec2 p, float t, float amp, float sea, vec2 D, float L, float A, float S,
+           inout vec2 s, inout vec3 j, inout float h) {
+  float k = 6.2832 / L;
+  float ph = k * (dot(D, p) - sqrt(9.8 / k) * t);
+  float a = A * amp;
+  float sn = sin(ph);
+  s += D * (k * a * cos(ph));
+  h += a * sn;
+  float q = S * sea * sn;
+  j += vec3(D.x * D.x, D.y * D.y, D.x * D.y) * q;
+}
+// Returns J; slope and normalised height (-1..1) come out through s / hn.
+float stSwellJ(vec2 p, float t, float amp, float sea, float lod, out vec2 s, out float hn) {
+  s = vec2(0.0);
+  vec3 j = vec3(0.0);
+  float h = 0.0;
+  stGwJ(p, t, amp, sea, vec2(0.9435, 0.3313), 34.0, 0.50, 0.20, s, j, h);
+  stGwJ(p, t, amp, sea, vec2(0.7593, -0.6508), 21.0, 0.32, 0.17, s, j, h);
+  stGwJ(p, t, amp, sea, vec2(-0.2873, 0.9578), 13.0, 0.20, 0.15, s, j, h);
+  stGwJ(p, t, amp, sea, vec2(0.9950, 0.0995), 7.5, 0.10, 0.13, s, j, h);
+  // Short chop: shading only (too fine for the vertex grid), fades with distance.
+  vec2 s2 = vec2(0.0);
+  vec3 j2 = vec3(0.0);
+  float h2 = 0.0;
+  stGwJ(p, t, amp, sea, vec2(0.4472, 0.8944), 4.6, 0.06, 0.12, s2, j2, h2);
+  stGwJ(p, t, amp, sea, vec2(-0.8, 0.6), 3.1, 0.04, 0.10, s2, j2, h2);
+  stGwJ(p, t, amp, sea, vec2(0.6, -0.8), 2.2, 0.025, 0.08, s2, j2, h2);
+  s += s2 * lod;
+  j += j2 * lod;
+  hn = (h + h2 * lod) / max(amp * 1.2, 1e-3);
+  float jxx = 1.0 - j.x;
+  float jzz = 1.0 - j.y;
+  return jxx * jzz - j.z * j.z;
+}
+`;
+
+/** Underwater caustics (needs GLSL_COMMON and a declared uTime). */
+export const GLSL_CAUSTIC = /* glsl */ `
+// Underwater caustics: two drifting Voronoi cell-edge layers multiplied, like
+// sunlight focused by a moving wavy surface. Returns ~0..1.
+float stCellEdge(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  float d1 = 8.0;
+  float d2 = 8.0;
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+      vec2 o = vec2(float(x), float(y));
+      vec2 h = vec2(stHash12(i + o), stHash12(i + o + 19.7));
+      vec2 r = o + 0.5 + 0.42 * sin(6.2832 * h + uTime * vec2(0.9, 1.1)) - f;
+      float d = dot(r, r);
+      if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+    }
+  return sqrt(d2) - sqrt(d1);
+}
+float stCaustic(vec2 p) {
+  vec2 w = vec2(stNoise(p * 0.35 + uTime * 0.11), stNoise(p * 0.35 - uTime * 0.09 + 4.0)) * 1.6;
+  float a = stCellEdge(p * 0.55 + w);
+  float b = stCellEdge(p * 0.83 - w * 0.7 + 11.3);
+  float ca = 1.0 - smoothstep(0.0, 0.2, a);
+  float cb = 1.0 - smoothstep(0.0, 0.24, b);
+  return ca * 0.65 + cb * 0.45 + ca * cb * 1.4;
 }
 `;
 
@@ -585,6 +656,113 @@ void stStation(int st, vec3 wp, vec3 n, vec3 bmin, vec3 bmax, float u, float v, 
   emis += cyan * stLine(v - (sz.y - 0.15), 0.07) * 2.0;
 }
 
+// ---------------------------------------------------------------- district buildings
+// 16: house (lap siding, trimmed windows, a front door, stone plinth; the
+// pitched roof is a separate mesh). 17: industrial shed (corrugated cladding,
+// concrete dado, roller doors with hazard jambs, clerestory glazing, ribbed
+// metal roof with skylight strips).
+void stDistrict(int st, vec3 wp, vec3 n, vec3 bmin, vec3 bmax, float u, float v, float faceW, float seed, float hv,
+                float dmg, float clp, out vec3 albedo, out float rough, out float metal, out vec3 emis, out float glassK) {
+  emis = vec3(0.0); glassK = 0.0; metal = 0.0; rough = 0.85;
+  float nz = stNoise(wp.xz * 0.5 + wp.y * 0.2 + seed);
+  bool house = st == 16;
+  if (n.y > 0.5) {
+    if (house) {
+      albedo = vec3(0.16, 0.12, 0.1);
+    } else {
+      float rib = stLine(fract((wp.x - bmin.x) / 0.9) - 0.5, 0.12);
+      vec3 base = mix(vec3(0.34, 0.35, 0.36), vec3(0.22, 0.24, 0.26), hv) * (0.85 + 0.2 * nz);
+      base *= 1.0 - 0.18 * rib;
+      float q = (wp.z - bmin.z) / 12.0;
+      float edgeK = step(3.0, min(min(wp.z - bmin.z, bmax.z - wp.z), min(wp.x - bmin.x, bmax.x - wp.x)));
+      float sky = stWin(fract(q), 0.44, 0.56, fwidth(q)) * edgeK;
+      albedo = mix(base, vec3(0.07, 0.09, 0.11), sky * 0.9);
+      metal = mix(0.5, 0.2, sky);
+      rough = mix(0.45, 0.1, sky);
+    }
+    if (dmg > 0.01) stRoofDamage(wp, bmin, bmax, seed, dmg, clp, albedo, rough, emis);
+    return;
+  }
+  if (n.y < -0.5) { albedo = vec3(0.04); return; }
+  float fromTop = bmax.y - wp.y;
+  float fwV = fwidth(v);
+  float lod = smoothstep(0.25, 0.8, max(fwidth(u / 1.5), fwidth(v / 1.5)));
+  float faceId = abs(n.x) > 0.5 ? (n.x > 0.0 ? 1.0 : 2.0) : (n.z > 0.0 ? 3.0 : 4.0);
+  if (house) {
+    float pick = stHash12(vec2(seed, 2.3));
+    vec3 paint = pick < 0.2 ? vec3(0.62, 0.6, 0.55) : pick < 0.4 ? vec3(0.55, 0.47, 0.34) : pick < 0.55 ? vec3(0.33, 0.41, 0.45)
+               : pick < 0.7 ? vec3(0.4, 0.45, 0.33) : pick < 0.85 ? vec3(0.42, 0.19, 0.13) : vec3(0.58, 0.54, 0.44);
+    float board = fract(v / 0.22);
+    vec3 wall = paint * (0.9 + 0.12 * stNoise(vec2(u * 0.3, v * 2.0) + seed));
+    wall *= 1.0 - 0.18 * (1.0 - smoothstep(0.0, 0.25, board)) * (1.0 - lod);
+    float plinth = 1.0 - smoothstep(0.5 - fwV, 0.5 + fwV, v);
+    wall = mix(wall, vec3(0.3, 0.28, 0.26) * (0.8 + 0.3 * nz), plinth);
+    // Windows every ~3.2 m, 2.8 m storeys above the plinth.
+    float nC = max(1.0, floor(faceW / 3.2 + 0.5));
+    float cw = faceW / nC;
+    float uu = u / cw;
+    float ci = floor(uu);
+    float fu = fract(uu);
+    float fl = (v - 0.5) / 2.8;
+    float fi = floor(fl);
+    float fv = fract(fl);
+    float storeys = floor((bmax.y - bmin.y - 0.5) / 2.8 + 0.25);
+    float inWall = step(0.0, fl) * step(fl, storeys - 0.001);
+    float doorBay = floor(stHash12(vec2(seed, faceId)) * nC);
+    bool door = abs(n.z) > 0.5 && fi < 0.5 && abs(ci - doorBay) < 0.5;
+    float fwu = fwidth(uu);
+    float fwl = fwidth(fl);
+    float wu = min(0.3, 0.6 / cw);
+    float dw = min(0.3, 0.5 / cw);
+    float mask = door ? stWin(fu, 0.5 - dw, 0.5 + dw, fwu) * stWin(fv, 0.0, 0.8, fwl) : stWin(fu, 0.5 - wu, 0.5 + wu, fwu) * stWin(fv, 0.32, 0.8, fwl);
+    mask *= inWall;
+    mask = mix(mask, 0.16 * inWall, lod);
+    float tw = 0.07 / cw;
+    float trim = stWin(fu, 0.5 - wu - tw, 0.5 + wu + tw, fwu) * stWin(fv, 0.29, 0.83, fwl) * inWall;
+    trim = clamp(trim - mask, 0.0, 1.0) * (1.0 - lod) * (door ? 0.0 : 1.0);
+    wall = mix(wall, vec3(0.75, 0.73, 0.69), trim);
+    float r1 = stHash13(vec3(ci + faceId * 31.0, fi, seed));
+    vec3 opening = door ? mix(vec3(0.25, 0.12, 0.07), vec3(0.1, 0.16, 0.2), step(0.5, r1)) : vec3(0.07, 0.09, 0.11) * (0.7 + 0.6 * r1);
+    albedo = mix(wall, opening, mask);
+    rough = mix(0.85, door ? 0.6 : 0.08, mask);
+    metal = mix(0.0, door ? 0.0 : 0.6, mask);
+    glassK = door ? 0.0 : mask * 0.8 * (1.0 - lod);
+    emis = vec3(1.0, 0.7, 0.4) * 0.18 * step(r1, 0.12) * (door ? 0.0 : 1.0) * mask;
+    if (dmg > 0.01) stWallDamage(wp, u, faceId, ci, fi, fv, mask, lod, seed, dmg, clp, fromTop, albedo, rough, metal, emis, glassK);
+    return;
+  }
+  float pick = stHash12(vec2(seed, 5.7));
+  vec3 clad = pick < 0.3 ? vec3(0.42, 0.44, 0.45) : pick < 0.5 ? vec3(0.16, 0.25, 0.35) : pick < 0.68 ? vec3(0.53, 0.49, 0.4)
+            : pick < 0.84 ? vec3(0.34, 0.12, 0.08) : vec3(0.19, 0.29, 0.21);
+  float corr = 0.5 + 0.5 * sin(u * 6.2832 / 0.18);
+  vec3 wall = clad * (0.84 + 0.22 * mix(corr, 0.5, lod)) * (0.9 + 0.15 * nz);
+  float dado = 1.0 - smoothstep(1.4 - fwV, 1.4 + fwV, v);
+  wall = mix(wall, vec3(0.36, 0.35, 0.33) * (0.85 + 0.3 * nz), dado);
+  float fascia = 1.0 - smoothstep(0.9 - fwV, 0.9 + fwV, fromTop);
+  wall = mix(wall, clad * 0.45, fascia);
+  float qc = u / 2.4;
+  float clere = stWin(fromTop, 1.6, 3.0, fwV) * stWin(fract(qc), 0.06, 0.94, fwidth(qc));
+  float bay = u / 14.0;
+  float fb = fract(bay);
+  float nB = floor(faceW / 14.0);
+  float inB = step(1.0, bay) * step(bay, nB);
+  float doorTop = min(5.5, (bmax.y - bmin.y) * 0.55);
+  float roller = stWin(fb, 0.2, 0.8, fwidth(bay)) * stWin(v, 0.0, doorTop, fwV) * inB;
+  float slats = 1.0 - 0.2 * stLine(fract(v / 0.12) - 0.5, 0.1) * (1.0 - lod);
+  albedo = mix(wall, vec3(0.06, 0.08, 0.1), clere);
+  albedo = mix(albedo, vec3(0.5, 0.5, 0.48) * slats * (0.85 + 0.2 * nz), roller);
+  float jamb = (stWin(fb, 0.17, 0.2, fwidth(bay)) + stWin(fb, 0.8, 0.83, fwidth(bay))) * stWin(v, 0.0, doorTop, fwV) * inB;
+  float hz = step(0.5, fract((v + u) / 0.35));
+  albedo = mix(albedo, mix(vec3(0.6, 0.45, 0.05), vec3(0.03), hz), clamp(jamb, 0.0, 1.0) * (1.0 - lod));
+  metal = mix(mix(0.45, 0.1, dado), 0.3, roller);
+  rough = mix(mix(0.5, 0.9, dado), 0.6, roller);
+  rough = mix(rough, 0.08, clere);
+  metal = mix(metal, 0.6, clere);
+  glassK = clere * 0.7;
+  emis = vec3(1.0, 0.85, 0.6) * 0.05 * clere * step(0.6, stHash12(vec2(floor(qc), seed)));
+  if (dmg > 0.01) stWallDamage(wp, u, faceId, floor(qc), floor(v / 4.0), fract(v / 4.0), clere, lod, seed, dmg, clp, fromTop, albedo, rough, metal, emis, glassK);
+}
+
 // envK scales the sky reflection: low floors mostly mirror the (darker) city
 // across the street rather than the sky. glassK selects the custom mirror
 // reflection (sky, skyline silhouette, sun glints) for glazing.
@@ -609,6 +787,11 @@ void stFacade(out vec3 albedo, out float rough, out float metal, out vec3 emis, 
   float faceW = xFace ? bmax.z - bmin.z : bmax.x - bmin.x;
   float v = wp.y - bmin.y;
 
+  if (st >= 16) {
+    stDistrict(st, wp, n, bmin, bmax, u, v, faceW, seed, hv, dmg, clp, albedo, rough, metal, emis, glassK);
+    envK = st == 16 ? 0.55 : 0.8;
+    return;
+  }
   if (st >= 12) {
     stStation(st, wp, n, bmin, bmax, u, v, faceW, seed, albedo, rough, metal, emis, glassK);
     return;
@@ -892,7 +1075,9 @@ vec3 stNatural(vec3 wp, vec3 n, float parkMode, out float rough) {
 export const GLSL_GROUND = /* glsl */ `
 varying vec3 vStPos;
 varying vec3 vStNrm;
+uniform float uTime;
 ${GLSL_NATURAL}
+${GLSL_CAUSTIC}
 
 void stCity(vec3 wp, out vec3 albedo, out float rough) {
   float sx = mod(wp.x + 520.0, 80.0) - 40.0;
@@ -1044,6 +1229,19 @@ void stGround(out vec3 albedo, out float rough) {
   } else {
     albedo = stNatural(wp, n, 0.0, rough);
   }
+  // Caustics: sunlight focused by the waves dances over the lake, sea and river bed.
+  float wl = ${f(WORLD.WATER_Y)};
+  if (wp.y < wl - 0.05) {
+    float dc = distance(cameraPosition, wp);
+    float sunUp = smoothstep(0.0, 0.25, uSunDir.y);
+    if (dc < 260.0 && sunUp > 0.0) {
+      float dep = wl - wp.y;
+      float k = smoothstep(0.05, 0.6, dep) * exp(-dep * 0.2) * (1.0 - smoothstep(170.0, 260.0, dc)) * sunUp;
+      float c = stCaustic(wp.xz * 0.55);
+      albedo *= 1.0 + c * k * 2.4;
+      albedo += vec3(0.05, 0.09, 0.08) * c * k;
+    }
+  }
 }
 `;
 
@@ -1091,6 +1289,8 @@ export function patchFog(mat: THREE.Material, atmo: AtmoUniforms, key: string): 
     shader.fragmentShader = shader.fragmentShader
       .replace("#include <common>", `#include <common>\nvarying vec3 vStFogWp;\n${GLSL_ATMO}`)
       .replace("#include <opaque_fragment>", "#include <opaque_fragment>\ngl_FragColor.rgb = stFog(gl_FragColor.rgb, vStFogWp);");
+    // moving cloud shadows (clouds.ts)
+    bindCloudShadow(shader, "vStFogWp");
   };
   const prevKey = mat.customProgramCacheKey.bind(mat);
   mat.customProgramCacheKey = () => prevKey() + "|st-fog-" + key;

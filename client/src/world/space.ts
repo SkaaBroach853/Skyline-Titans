@@ -21,6 +21,12 @@ const P_LIGHT = 4;
 const P_FOIL = 5;
 const P_PLATE = 6;
 const P_DARK = 7;
+const P_SILVER = 8;
+const P_RAD = 9;
+const P_AMBER = 10;
+const P_DISH = 11;
+const P_RCS = 12;
+const P_TRUSS = 13;
 
 const C_WHITE = lin(0.62, 0.63, 0.65);
 const C_GREY = lin(0.28, 0.29, 0.31);
@@ -28,6 +34,10 @@ const C_DARK = lin(0.06, 0.065, 0.07);
 const C_RED = lin(1.0, 0.08, 0.04);
 const C_GREEN = lin(0.1, 1.0, 0.3);
 const C_WLIGHT = lin(1.0, 0.95, 0.85);
+const C_GOLD = lin(0.78, 0.53, 0.16);
+const C_SILV = lin(0.72, 0.73, 0.76);
+const C_PAINT = lin(0.74, 0.74, 0.72);
+const C_AMBER = lin(0.4, 0.25, 0.07);
 
 /** Collects non-indexed parts with colour/part/design attributes. */
 class Builder {
@@ -93,10 +103,11 @@ class Builder {
   }
 }
 
-function spaceMaterial(atmo: AtmoUniforms, ship: boolean): THREE.ShaderMaterial {
+function spaceMaterial(atmo: AtmoUniforms, ship: boolean, doubleSided = false): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: { ...atmo },
     defines: ship ? { ST_SHIP: 1 } : {},
+    side: doubleSided ? THREE.DoubleSide : THREE.FrontSide,
     vertexShader: /* glsl */ `
       attribute vec3 aCol;
       attribute float aPart;
@@ -157,10 +168,42 @@ function spaceMaterial(atmo: AtmoUniforms, ship: boolean): THREE.ShaderMaterial 
         float shin = 50.0;
         float reflK = 0.08;
         vec3 em = vec3(0.0);
-        if (part == ${P_PANEL}) {
-          float g = stGrid(vLp, 0.9, 0.04);
-          alb = mix(vec3(0.015, 0.025, 0.08), vec3(0.45, 0.47, 0.5), g);
-          specK = 1.4; shin = 220.0; reflK = 0.35;
+        // metal: highlights and reflections tinted by the surface colour
+        vec3 metal = vec3(0.0);
+        if (part == ${P_PANEL} || part == ${P_AMBER}) {
+          // solar cells under cover glass: fine cell grid, bright panel seams
+          float cells = stGrid(vLp, 3.2, 0.035);
+          float seams = stGrid(vLp, 0.42, 0.03);
+          vec3 cell = part == ${P_PANEL} ? vec3(0.012, 0.022, 0.075) : vec3(0.34, 0.2, 0.05);
+          cell *= 0.85 + 0.3 * stHash13(floor(vLp * 3.2));
+          alb = mix(cell, part == ${P_PANEL} ? vec3(0.32, 0.34, 0.38) : vec3(0.62, 0.5, 0.3), max(cells * 0.35, seams));
+          specK = 2.2; shin = 420.0; reflK = 0.42;
+        } else if (part == ${P_SILVER}) {
+          float n = stNoise(vLp.xy * 5.0 + vLp.z * 3.0) - 0.5;
+          float n2 = stNoise(vLp.zy * 13.0 + vLp.x * 7.0) - 0.5;
+          N = normalize(N + vec3(n + n2 * 0.5, -n, n2) * 0.55);
+          alb = vec3(0.05);
+          metal = vec3(0.78, 0.79, 0.82);
+          specK = 1.0; shin = 30.0; reflK = 0.6;
+        } else if (part == ${P_RAD}) {
+          // optical solar reflector tiles: white with mirror seams
+          float g = stGrid(vLp, 2.0, 0.04);
+          alb = mix(vec3(0.82), vec3(0.4), g);
+          specK = 0.6; shin = 90.0; reflK = 0.22;
+        } else if (part == ${P_DISH}) {
+          alb = vCol;
+          specK = 0.25; shin = 18.0; reflK = 0.05;
+        } else if (part == ${P_TRUSS}) {
+          alb = vCol * 0.6;
+          metal = vCol * 0.7;
+          specK = 0.9; shin = 70.0; reflK = 0.3;
+        } else if (part == ${P_RCS}) {
+          // reaction-control quads: short bright puffs now and then
+          float h = stHash13(floor(vLp * 0.5 + 3.0));
+          float fire = step(0.985, fract(uTime * 0.37 + h * 7.0));
+          alb = vec3(0.05);
+          em = vec3(0.75, 0.85, 1.0) * fire * 6.0;
+          specK = 0.6; shin = 60.0;
         } else if (part == ${P_WINDOW}) {
           vec3 q = floor(vLp * vec3(0.5, 0.7, 0.5));
           float h = stHash13(q);
@@ -176,27 +219,38 @@ function spaceMaterial(atmo: AtmoUniforms, ship: boolean): THREE.ShaderMaterial 
           em = vCol * (0.4 + 9.0 * blink);
           alb = vec3(0.05);
         } else if (part == ${P_FOIL}) {
-          float n = stNoise(vLp.xy * 3.0 + vLp.z * 2.0) - 0.5;
-          N = normalize(N + vec3(n, -n, n * 0.5) * 0.5);
-          alb = vec3(0.6, 0.42, 0.1);
-          specK = 1.2; shin = 25.0; reflK = 0.25;
+          // crinkled gold multi-layer insulation
+          float n = stNoise(vLp.xy * 4.0 + vLp.z * 2.5) - 0.5;
+          float n2 = stNoise(vLp.zx * 11.0 + vLp.y * 6.0) - 0.5;
+          N = normalize(N + vec3(n + n2 * 0.6, -n + n2 * 0.4, n * 0.5 - n2) * 0.6);
+          alb = vec3(0.06, 0.04, 0.01);
+          metal = vec3(0.85, 0.58, 0.18);
+          specK = 1.0; shin = 26.0; reflK = 0.55;
         } else if (part == ${P_PLATE}) {
-          alb *= 1.0 - 0.45 * stGrid(vLp, 0.2, 0.025);
-          alb *= 0.9 + 0.2 * stHash13(floor(vLp * vec3(0.2, 0.33, 0.12)));
+          // hull plating: panel lines at two scales, per-plate tone
+          alb *= 1.0 - 0.45 * stGrid(vLp, 0.2, 0.025) - 0.2 * stGrid(vLp, 0.8, 0.03);
+          alb *= 0.88 + 0.24 * stHash13(floor(vLp * vec3(0.2, 0.33, 0.12)));
           specK = 0.45; shin = 60.0; reflK = 0.12;
         } else if (part == ${P_DARK}) {
           specK = 0.2; shin = 20.0;
         }
         float spK = smoothstep(900.0, 2000.0, vWp.y);
-        vec3 sunC = mix(vec3(1.0, 0.78, 0.56) * 1.3, vec3(1.0, 0.93, 0.85) * 1.25, spK);
+        vec3 sunC = mix(vec3(1.0, 0.78, 0.56) * 1.3, vec3(1.0, 0.95, 0.9) * 1.6, spK);
         float ndl = max(dot(N, L), 0.0);
+        // In orbit: no sky fill at all - hard black shadows, only blue earthshine from below.
         vec3 amb = mix(mix(vec3(0.36, 0.3, 0.23), vec3(0.55, 0.64, 0.85), 0.5 + 0.5 * N.y) * 0.5,
-                       vec3(0.1, 0.14, 0.21) * (0.65 - 0.45 * N.y) + vec3(0.015), spK);
+                       vec3(0.07, 0.1, 0.16) * max(0.0, 0.25 - 0.75 * N.y) + vec3(0.004), spK);
         vec3 H = normalize(L + V);
+        vec3 spec = sunC * pow(max(dot(N, H), 0.0), shin) * specK * step(0.0, dot(N, L));
         vec3 col = alb * (sunC * ndl + amb);
-        col += sunC * pow(max(dot(N, H), 0.0), shin) * specK * step(0.0, dot(N, L));
         float fr = 0.04 + 0.96 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
-        col += stSky(reflect(-V, N), 1.0, vWp.y) * (reflK + fr * 0.5) * (0.4 + 0.6 * reflK);
+        vec3 env = stSky(reflect(-V, N), 1.0, vWp.y);
+        if (metal.r + metal.g + metal.b > 0.0) {
+          col += metal * (spec * 1.6 + sunC * ndl * 0.18 + env * reflK + amb * 0.5);
+        } else {
+          col += spec;
+          col += env * (reflK + fr * 0.5) * (0.4 + 0.6 * reflK);
+        }
         col += em;
         col = stFog(col, vWp);
         gl_FragColor = vec4(col, 1.0);
@@ -208,20 +262,119 @@ function spaceMaterial(atmo: AtmoUniforms, ship: boolean): THREE.ShaderMaterial 
 }
 
 // ---------------------------------------------------------------- designs
-function satelliteGeometry(): THREE.BufferGeometry {
-  const b = new Builder();
-  b.box(3, 3, 4, C_WHITE, P_FOIL, 0, 0, 0);
-  b.box(3.2, 0.6, 4.2, C_GREY, P_PLATE, 0, 1.8, 0);
-  for (const s of [-1, 1]) {
-    b.add(new THREE.CylinderGeometry(0.12, 0.12, 3, 6), C_GREY, P_DARK, s * 3, 0, 0, 0, 0, Math.PI / 2);
-    b.box(8.5, 3.2, 0.15, C_DARK, P_PANEL, s * 8.9, 0, 0);
-    b.box(8.5, 3.2, 0.15, C_DARK, P_PANEL, s * 17.6, 0, 0);
-    b.add(new THREE.SphereGeometry(0.28, 6, 4), s > 0 ? C_GREEN : C_RED, P_LIGHT, s * 22, 0, 0);
+/** Parabolic dish of radius R and depth, opening toward +Y. */
+function dishGeo(R: number, depth: number, seg = 24): THREE.BufferGeometry {
+  const pts: THREE.Vector2[] = [];
+  for (let i = 0; i <= 8; i++) {
+    const r = (R * i) / 8;
+    pts.push(new THREE.Vector2(Math.max(r, 0.001), depth * (r / R) ** 2));
   }
-  const dish = new THREE.ConeGeometry(2.3, 0.9, 18, 1);
-  b.add(dish, C_WHITE, P_HULL, 0, -2.4, 1.0, Math.PI, 0, 0);
-  b.add(new THREE.CylinderGeometry(0.08, 0.08, 4, 5), C_GREY, P_DARK, 0, 3.6, -1.2);
-  b.add(new THREE.SphereGeometry(0.3, 6, 4), C_WLIGHT, P_LIGHT, 0, 5.7, -1.2);
+  return new THREE.LatheGeometry(pts, seg);
+}
+
+/**
+ * Satellite buses (aDesign): +Z = flight direction, +Y = away from the planet.
+ * 0 "Relay" comms sat, 1 "Survey" imaging sat, 2 power truss segment,
+ * 3 spent upper stage (tumbling debris).
+ */
+function satBusGeometry(): THREE.BufferGeometry {
+  const b = new Builder();
+  // 0: Relay - gold box bus, OSR radiators, two big offset reflectors, feed horns
+  b.design = 0;
+  b.box(3.0, 3.4, 3.0, C_GOLD, P_FOIL, 0, 0, 0);
+  for (const s of [-1, 1]) b.box(0.08, 3.2, 2.8, C_WHITE, P_RAD, s * 1.54, 0, 0);
+  b.box(3.05, 0.1, 3.05, C_SILV, P_SILVER, 0, 1.74, 0);
+  b.add(new THREE.CylinderGeometry(0.22, 0.5, 0.8, 14, 1, true), C_GREY, P_TRUSS, 0, 2.15, 0);
+  b.add(new THREE.CylinderGeometry(0.035, 0.035, 2.2, 5), C_GREY, P_TRUSS, 0.9, 2.8, 0.9);
+  for (let k = 0; k < 6; k++) {
+    const a = (k / 6) * Math.PI * 2;
+    b.add(new THREE.ConeGeometry(0.22, 0.6, 10, 1, true), C_PAINT, P_DISH, Math.cos(a) * 0.55, -2.0, Math.sin(a) * 0.55, Math.PI, 0, 0);
+  }
+  for (const s of [-1, 1]) {
+    b.box(0.12, 0.12, 1.5, C_GREY, P_TRUSS, 0, -1.1, s * 2.2);
+    b.add(dishGeo(1.75, 0.5), C_PAINT, P_DISH, 0, -1.35, s * 3.25, s > 0 ? -2.5 : 2.5, 0, 0);
+  }
+  for (const [x, z] of [[1.4, 1.4], [-1.4, 1.4], [1.4, -1.4], [-1.4, -1.4]]) b.box(0.18, 0.18, 0.18, C_DARK, P_RCS, x, 1.6, z);
+  b.add(new THREE.SphereGeometry(0.1, 6, 4), C_RED, P_LIGHT, 0, 3.95, 0);
+
+  // 1: Survey - silver hex bus, nadir telescope with a black aperture, star trackers
+  b.design = 1;
+  b.add(new THREE.CylinderGeometry(1.45, 1.45, 4.4, 6, 1), C_SILV, P_SILVER, 0, 0, 0, Math.PI / 2, 0, 0);
+  b.box(2.4, 0.5, 4.2, C_GOLD, P_FOIL, 0, -1.25, 0);
+  b.add(new THREE.CylinderGeometry(0.9, 0.9, 2.0, 22, 1, true), C_WHITE, P_RAD, 0, -2.4, 1.0);
+  b.add(new THREE.CircleGeometry(0.88, 22), C_DARK, P_DARK, 0, -3.1, 1.0, Math.PI / 2, 0, 0);
+  b.add(new THREE.TorusGeometry(0.9, 0.06, 6, 22), C_GREY, P_TRUSS, 0, -3.4, 1.0, Math.PI / 2, 0, 0);
+  for (const s of [-1, 1]) {
+    b.box(0.35, 0.35, 0.4, C_DARK, P_TRUSS, s * 0.7, 1.35, -1.6);
+    b.add(new THREE.ConeGeometry(0.22, 0.5, 10, 1, true), C_DARK, P_DARK, s * 0.7, 1.7, -1.6);
+  }
+  b.add(new THREE.CylinderGeometry(0.04, 0.04, 3.2, 5), C_GREY, P_TRUSS, -1.4, 0.9, -1.2, 0, 0, Math.PI / 3);
+  b.add(dishGeo(0.55, 0.15, 16), C_PAINT, P_DISH, -2.8, 1.7, -1.2, 0, 0, Math.PI / 3);
+  for (const [x, z] of [[1.0, 2.1], [-1.0, 2.1], [1.0, -2.1], [-1.0, -2.1]]) b.box(0.16, 0.16, 0.16, C_DARK, P_RCS, x, 0.9, z);
+
+  // 2: power truss segment - lattice, pressurised module, radiators
+  b.design = 2;
+  const L = 44, bay = 2.75, hw = 1.2;
+  for (const y of [-hw, hw]) for (const z of [-hw, hw]) b.box(L, 0.16, 0.16, C_SILV, P_TRUSS, 0, y, z);
+  const diag = Math.hypot(bay, hw * 2);
+  const ang = Math.atan2(hw * 2, bay);
+  for (let i = 0; i <= L / bay; i++) {
+    const x = -L / 2 + i * bay;
+    for (const s of [-1, 1]) {
+      b.box(0.1, hw * 2, 0.1, C_SILV, P_TRUSS, x, 0, s * hw);
+      b.box(0.1, 0.1, hw * 2, C_SILV, P_TRUSS, x, s * hw, 0);
+    }
+    if (i < L / bay) {
+      const cx = x + bay / 2;
+      const flip = i % 2 ? 1 : -1;
+      for (const s of [-1, 1]) {
+        b.box(diag, 0.08, 0.08, C_SILV, P_TRUSS, cx, 0, s * hw, 0, 0, ang * flip);
+        b.box(diag, 0.08, 0.08, C_SILV, P_TRUSS, cx, s * hw, 0, 0, ang * flip, 0);
+      }
+    }
+  }
+  b.add(new THREE.CylinderGeometry(2.1, 2.1, 11, 20, 1), C_PAINT, P_PLATE, 0, -3.6, 0, Math.PI / 2, 0, 0);
+  for (const s of [-1, 1]) {
+    b.add(new THREE.CylinderGeometry(s > 0 ? 0.9 : 2.1, s > 0 ? 2.1 : 0.9, 1.4, 20, 1), C_PAINT, P_PLATE, 0, -3.6, s * 6.2, Math.PI / 2, 0, 0);
+    b.add(new THREE.TorusGeometry(0.85, 0.12, 6, 18), C_GREY, P_TRUSS, 0, -3.6, s * 6.95);
+    b.box(0.6, 0.6, 1.2, C_DARK, P_RCS, s * 1.9, -3.6, 4.4);
+    // radiator wings hang edge-on below the truss
+    for (let k = 0; k < 3; k++) b.box(0.08, 3.0, 7.5, C_WHITE, P_RAD, s * (7 + k * 0.4), -3.2 - k * 3.2, 0);
+    b.box(0.2, 10, 0.2, C_SILV, P_TRUSS, s * 7.4, -6.2, 0);
+  }
+  b.add(new THREE.SphereGeometry(0.25, 6, 4), C_WLIGHT, P_LIGHT, 0, 1.4, 0);
+
+  // 3: spent upper stage
+  b.design = 3;
+  b.add(new THREE.CylinderGeometry(1.6, 1.6, 8, 20, 1), C_PAINT, P_PLATE, 0, 0, 0, Math.PI / 2, 0, 0);
+  b.add(new THREE.CylinderGeometry(1.62, 1.62, 1.6, 20, 1, true), lin(0.55, 0.26, 0.07), P_HULL, 0, 0, -2.6, Math.PI / 2, 0, 0);
+  b.add(new THREE.CylinderGeometry(1.0, 1.6, 1.2, 20, 1), C_GOLD, P_FOIL, 0, 0, 4.6, Math.PI / 2, 0, 0);
+  b.add(new THREE.CylinderGeometry(0.35, 1.05, 1.9, 18, 1, true), C_DARK, P_TRUSS, 0, 0, -4.9, -Math.PI / 2, 0, 0);
+  return b.build();
+}
+
+/** Solar arrays (aDesign, rotated about local X to track the sun). Normal = local Z. */
+function satArrayGeometry(): THREE.BufferGeometry {
+  const b = new Builder();
+  b.design = 0;
+  for (const s of [-1, 1]) {
+    b.box(2.6, 0.1, 0.1, C_SILV, P_TRUSS, s * 2.85, 0, 0);
+    for (let k = 0; k < 4; k++) {
+      b.box(2.3, 3.4, 0.05, C_DARK, P_PANEL, s * (5.35 + k * 2.42), 0, 0);
+      b.box(0.08, 3.4, 0.08, C_SILV, P_TRUSS, s * (4.15 + k * 2.42), 0, 0);
+    }
+  }
+  b.design = 1;
+  b.box(1.6, 0.1, 0.1, C_SILV, P_TRUSS, 2.2, 0, 0);
+  for (let k = 0; k < 3; k++) b.box(2.6, 3.0, 0.05, C_DARK, P_PANEL, 4.4 + k * 2.7, 0, 0);
+  b.design = 2;
+  for (const s of [-1, 1]) {
+    for (const x of [25.5, 32.5]) {
+      b.box(0.25, 34, 0.25, C_SILV, P_TRUSS, s * x, 0, 0);
+      for (const y of [-1, 1]) b.box(4.6, 15.5, 0.04, C_AMBER, P_AMBER, s * x, y * 9.0, 0);
+    }
+    b.box(10, 0.3, 0.3, C_SILV, P_TRUSS, s * 27, 0, 0);
+  }
   return b.build();
 }
 
@@ -254,6 +407,7 @@ function shipGeometry(): { geo: THREE.BufferGeometry; designs: ShipDesign[] } {
     b.add(new THREE.SphereGeometry(0.9, 6, 4), s > 0 ? C_GREEN : C_RED, P_LIGHT, s * 25, 6, -26);
   }
   for (const x of [-10, 0, 10]) b.cylZ(5.4, 5.8, 4, 12, C_DARK, P_ENGINE, x, 0, -84);
+  for (const [x, y, z] of [[-11, 5, 118], [11, 5, 118], [-15, 8, -70], [15, 8, -70], [-15, -8, -70], [15, -8, -70]]) b.box(1.6, 1.6, 1.6, C_DARK, P_RCS, x, y, z);
   b.add(new THREE.SphereGeometry(0.9, 6, 4), C_WLIGHT, P_LIGHT, 0, 0, 132);
   b.add(new THREE.SphereGeometry(0.9, 6, 4), C_RED, P_LIGHT, 0, 35.5, -55);
   for (let i = 0; i < 26; i++) {
@@ -286,6 +440,7 @@ function shipGeometry(): { geo: THREE.BufferGeometry; designs: ShipDesign[] } {
     b.add(new THREE.SphereGeometry(0.8, 6, 4), s > 0 ? C_GREEN : C_RED, P_LIGHT, s * 14, 0, -85);
   }
   for (const x of [-7, 7]) for (const y of [-6, 6]) b.cylZ(4.6, 5.0, 4, 10, C_DARK, P_ENGINE, x, y, -115);
+  for (const [x, y, z] of [[-12, 7, 96], [12, 7, 96], [-14, 11, -100], [14, 11, -100], [-14, -11, -100], [14, -11, -100]]) b.box(1.2, 1.2, 1.2, C_DARK, P_RCS, x, y, z);
   b.add(new THREE.SphereGeometry(0.8, 6, 4), C_WLIGHT, P_LIGHT, 0, 4, 119);
   designs.push({ engines: [
     { x: -7, y: -6, z: -118, s: 13 }, { x: 7, y: -6, z: -118, s: 13 }, { x: -7, y: 6, z: -118, s: 13 }, { x: 7, y: 6, z: -118, s: 13 },
@@ -311,6 +466,7 @@ function shipGeometry(): { geo: THREE.BufferGeometry; designs: ShipDesign[] } {
     b.add(new THREE.SphereGeometry(0.8, 6, 4), s > 0 ? C_GREEN : C_RED, P_LIGHT, s * 36, 0, -48);
   }
   for (const x of [-5, 5]) b.cylZ(3.6, 4.0, 4, 10, C_DARK, P_ENGINE, x, 3, -51);
+  for (const [x, y, z] of [[-3, 1, 50], [3, 1, 50], [-30, 1, -44], [30, 1, -44]]) b.box(1, 1, 1, C_DARK, P_RCS, x, y, z);
   designs.push({ engines: [{ x: -5, y: 3, z: -53, s: 11 }, { x: 5, y: 3, z: -53, s: 11 }] });
   return { geo: b.build(), designs };
 }
@@ -397,6 +553,12 @@ interface Orbit {
   w: number;
   ph: number;
   s: number;
+  design: number;
+  /** spent stages tumble: spin axis and rate */
+  tx: number;
+  ty: number;
+  tz: number;
+  tw: number;
 }
 interface ShipPath {
   design: number;
@@ -412,6 +574,7 @@ interface ShipPath {
 export class SpaceScenery {
   readonly objects: THREE.Object3D[] = [];
   private readonly sats: THREE.InstancedMesh;
+  private readonly arrays: THREE.InstancedMesh;
   private readonly ships: THREE.InstancedMesh;
   private readonly ring: THREE.Mesh;
   private readonly orbits: Orbit[] = [];
@@ -428,6 +591,7 @@ export class SpaceScenery {
   private readonly z = new THREE.Vector3();
   private readonly s = new THREE.Vector3();
   private readonly e = new THREE.Vector3();
+  private readonly zero = new THREE.Matrix4().makeScale(0, 0, 0);
 
   constructor(atmo: AtmoUniforms, fx: Fx, quality: Quality, city: CityLayout) {
     void quality;
@@ -436,11 +600,23 @@ export class SpaceScenery {
     this.sun = atmo.uSunDir.value;
     const mat = spaceMaterial(atmo, false);
     const shipMat = spaceMaterial(atmo, true);
+    const satMat = spaceMaterial(atmo, true, true);
 
     // Satellites: 4 close to the station, 8 on wider inclined orbits.
+    // Designs: 0 relay, 1 survey, 2 power truss, 3 spent stage.
     const N = 12;
-    this.sats = new THREE.InstancedMesh(satelliteGeometry(), mat, N);
+    const satDesigns = [2, 0, 1, 3, 0, 1, 0, 3, 1, 2, 0, 1];
+    const busGeo = satBusGeometry();
+    const arrGeo = satArrayGeometry();
+    const iDes = new Float32Array(satDesigns);
+    busGeo.setAttribute("iDesign", new THREE.InstancedBufferAttribute(iDes, 1));
+    arrGeo.setAttribute("iDesign", new THREE.InstancedBufferAttribute(iDes.slice(), 1));
+    this.sats = new THREE.InstancedMesh(busGeo, satMat, N);
     this.sats.name = "Satellites";
+    this.arrays = new THREE.InstancedMesh(arrGeo, satMat, N);
+    this.arrays.name = "SolarArrays";
+    this.arrays.frustumCulled = false;
+    this.arrays.matrixAutoUpdate = false;
     for (let i = 0; i < N; i++) {
       const h = (k: number) => {
         const t = Math.sin((i + 1) * 12.9898 + k * 78.233) * 43758.5453;
@@ -459,7 +635,13 @@ export class SpaceScenery {
         node: h(7) * Math.PI * 2,
         w: (speed / r) * (h(8) < 0.5 ? 1 : -1),
         ph: h(9) * Math.PI * 2,
-        s: near ? 1.3 + h(10) * 0.5 : 1.5 + h(10) * 1.2,
+        // near ones at true size; far ones a little larger so they read from the station
+        s: (near ? 1 : 1.8 + h(10) * 0.8) * (satDesigns[i] === 2 ? 1 : 1.25),
+        design: satDesigns[i],
+        tx: h(11) - 0.5,
+        ty: h(12) - 0.5,
+        tz: h(13) - 0.5,
+        tw: 0.04 + h(14) * 0.08,
       });
     }
     this.sats.frustumCulled = false;
@@ -494,13 +676,15 @@ export class SpaceScenery {
     this.ring.name = "StationRing";
     this.ring.castShadow = true;
     this.ring.matrixAutoUpdate = false;
-    this.objects.push(this.sats, this.ships, extras, this.ring);
+    this.objects.push(this.sats, this.arrays, this.ships, extras, this.ring);
     this.update(0);
   }
 
   update(time: number): void {
     const m = this.m;
-    // Satellites: panels square to the sun, x along the orbital motion.
+    // Satellites: the bus flies nose-forward with its belly to the planet;
+    // the solar arrays turn on their booms to face the sun. Spent stages tumble.
+    const zero = this.zero;
     for (let i = 0; i < this.orbits.length; i++) {
       const o = this.orbits[i];
       const th = o.ph + o.w * time;
@@ -508,16 +692,31 @@ export class SpaceScenery {
       const ct = Math.cos(th), stt = Math.sin(th);
       // u = (cn, 0, sn), v = (-sn ci, si, cn ci)
       this.p.set(o.cx + o.r * (ct * cn - stt * sn * ci), o.cy + o.r * stt * si, o.cz + o.r * (ct * sn + stt * cn * ci));
-      this.v.set(-stt * cn - ct * sn * ci, ct * si, -stt * sn + ct * cn * ci);
-      this.z.copy(this.sun);
-      this.x.copy(this.v).addScaledVector(this.z, -this.v.dot(this.z)).normalize();
-      this.y.crossVectors(this.z, this.x);
-      m.makeBasis(this.x, this.y, this.z);
-      m.scale(this.s.setScalar(o.s));
-      m.setPosition(this.p);
+      this.v.set(-stt * cn - ct * sn * ci, ct * si, -stt * sn + ct * cn * ci).multiplyScalar(Math.sign(o.w));
+      this.s.setScalar(o.s);
+      if (o.design === 3) {
+        this.e.set(o.tx, o.ty, o.tz).normalize();
+        this.q.setFromAxisAngle(this.e, o.ph + time * o.tw);
+        m.compose(this.p, this.q, this.s);
+        this.sats.setMatrixAt(i, m);
+        this.arrays.setMatrixAt(i, zero);
+        continue;
+      }
+      this.z.copy(this.v).normalize();
+      this.y.set(0, 1, 0).addScaledVector(this.z, -this.z.y).normalize();
+      this.x.crossVectors(this.y, this.z);
+      m.makeBasis(this.x, this.y, this.z).scale(this.s).setPosition(this.p);
       this.sats.setMatrixAt(i, m);
+      // array: same boom axis (x), face normal = the sun direction minus its x part
+      this.z.copy(this.sun).addScaledVector(this.x, -this.sun.dot(this.x));
+      if (this.z.lengthSq() < 1e-4) this.z.copy(this.y);
+      this.z.normalize();
+      this.y.crossVectors(this.z, this.x);
+      m.makeBasis(this.x, this.y, this.z).scale(this.s).setPosition(this.p);
+      this.arrays.setMatrixAt(i, m);
     }
     this.sats.instanceMatrix.needsUpdate = true;
+    this.arrays.instanceMatrix.needsUpdate = true;
 
     // Starships on slow ellipses, banking gently into the turn.
     let glow = 0;

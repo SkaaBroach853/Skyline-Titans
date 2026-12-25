@@ -20,6 +20,10 @@ import { buildBridgeCables, buildGlows, buildLamps, buildTrees, collectRoofGlows
 import { Landmarks, buildRoads, buildWilds } from "./outer";
 import { StreetDetail } from "./street";
 import { RoofProps } from "./roofs";
+import { DistrictScenery } from "./districts";
+import { RIM } from "../engine/rim";
+import { CloudField } from "./clouds";
+import { bindCloudShadow } from "./cloudShadow";
 
 export type Quality = "low" | "medium" | "high";
 
@@ -64,6 +68,7 @@ function styleCode(b: Box, apex: { x: number; z: number }): number {
     default: {
       const nearApex = Math.abs((b.minX + b.maxX) / 2 - apex.x) < 1 && Math.abs((b.minZ + b.maxZ) / 2 - apex.z) < 1;
       if (nearApex || b.style === 6) return 6;
+      if (b.style >= 16) return b.style; // district house / industrial shed (districts.ts)
       return Math.max(0, Math.min(5, b.style));
     }
   }
@@ -98,6 +103,8 @@ export class Environment {
   private readonly landmarks: Landmarks;
   private readonly street: StreetDetail;
   private readonly roofs: RoofProps;
+  private readonly districts: DistrictScenery;
+  private readonly clouds: CloudField;
   private readonly glowBase: Float32Array;
   private readonly glowsByRoot = new Map<number, number[]>();
   private readonly quality: Quality;
@@ -112,6 +119,7 @@ export class Environment {
     const elev = THREE.MathUtils.degToRad(32);
     const azim = THREE.MathUtils.degToRad(148); // measured from +X toward +Z
     this.sunDir = new THREE.Vector3(Math.cos(elev) * Math.cos(azim), Math.sin(elev), Math.cos(elev) * Math.sin(azim)).normalize();
+    RIM.uRimSun.value.copy(this.sunDir);
     this.atmo = {
       uSunDir: { value: this.sunDir },
       uHorizon: { value: HORIZON.clone() },
@@ -129,8 +137,9 @@ export class Environment {
     renderer.toneMappingExposure = 1.0;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.shadowMap.enabled = this.shadowsOn;
-    // r187 removed PCFSoftShadowMap (it falls back to PCF with a warning); PCF
-    // with a wider Vogel-disk radius gives the soft look on "high".
+    // r187 removed PCFSoftShadowMap (it falls back to PCF with a warning). Its
+    // PCF takes hardware-filtered taps on a Vogel disk rotated by interleaved
+    // gradient noise, so a radius of a few texels gives a soft penumbra.
     renderer.shadowMap.type = THREE.PCFShadowMap;
 
     this.root.name = "Environment";
@@ -151,19 +160,23 @@ export class Environment {
     scene.fog = this.fog;
 
     // ---- lights
-    const hemi = new THREE.HemisphereLight(lin(0.55, 0.64, 0.85), lin(0.36, 0.3, 0.23), 1.7);
+    // Sky fill vs sun tuned for photographic contrast: shadowed ground sits
+    // around a third of the sunlit value (contact darkening comes from AO).
+    const hemi = new THREE.HemisphereLight(lin(0.55, 0.64, 0.85), lin(0.36, 0.3, 0.23), 1.5);
     this.root.add(hemi);
-    this.sun = new THREE.DirectionalLight(SUN_COLOR, 4.2);
+    this.sun = new THREE.DirectionalLight(SUN_COLOR, 4.6);
     this.sun.castShadow = this.shadowsOn;
-    this.mapSize = quality === "high" ? 2048 : 1024;
+    // Texel size over the 280 m box: 9 cm (high), 14 cm (medium).
+    this.mapSize = quality === "high" ? 3072 : 2048;
     this.shadowTexel = (SHADOW_HALF * 2) / this.mapSize;
-    this.baseNormalBias = quality === "high" ? 0.12 : 0.22;
+    this.baseNormalBias = quality === "high" ? 0.09 : 0.13;
     if (this.shadowsOn) {
       const sh = this.sun.shadow;
       sh.mapSize.set(this.mapSize, this.mapSize);
       this.setShadowBox(SHADOW_HALF, SHADOW_DIST);
       sh.bias = -0.0004;
-      sh.radius = quality === "high" ? 2.5 : 1.5;
+      // ~25-30 cm penumbra: soft like real sunlight at this scale.
+      sh.radius = quality === "high" ? 3.2 : 2.2;
     }
     // Light-space basis matching the shadow camera's lookAt (up = +Y).
     this.lsRight.crossVectors(new THREE.Vector3(0, 1, 0), this.sunDir).normalize();
@@ -191,6 +204,8 @@ export class Environment {
     for (const o of this.street.objects) this.root.add(o);
     this.roofs = new RoofProps(city, quality, this.atmo);
     for (const o of this.roofs.objects) this.root.add(o);
+    this.districts = new DistrictScenery(city, quality, this.atmo, glows);
+    for (const o of this.districts.objects) this.root.add(o);
     collectRoofGlows(city, glows);
     this.landmarks = new Landmarks(this.atmo, quality, glows);
     for (const o of this.landmarks.objects) this.root.add(o);
@@ -217,6 +232,8 @@ export class Environment {
     });
     this.space = new SpaceScenery(this.atmo, this.fx, quality, city);
     for (const o of this.space.objects) this.root.add(o);
+    this.clouds = new CloudField(this.atmo, quality);
+    for (const o of this.clouds.objects) this.root.add(o);
     this.destruction = new Destruction({
       boxes,
       attr: boxes.geometry.getAttribute("aBox") as THREE.InstancedBufferAttribute,
@@ -248,6 +265,17 @@ export class Environment {
     this.atmo.uFogCol.value.copy(HORIZON).lerp(HAZE_HIGH, sp * 0.85);
     this.fog.color.copy(this.atmo.uFogCol.value);
     this.fog.density = FOG_D * Math.exp((-0.75 * Math.max(h, 0)) / 520);
+    // Inside a cloud the haze closes in to a few tens of metres.
+    this.clouds.update(dt, time, camera);
+    const cd = this.clouds.cameraDensity;
+    if (cd > 0) {
+      const r = Math.exp(-Math.max(h, 0) / 520);
+      const vis = 260 - 200 * cd; // metres to ~95% opacity
+      this.atmo.uFogD.value = FOG_D + (Math.sqrt(3 / (r * Math.sqrt(r))) / vis) * Math.min(1, cd * 1.6);
+      this.atmo.uFogCol.value.lerp(this.clouds.interior, Math.min(1, cd * 2));
+      this.fog.color.copy(this.atmo.uFogCol.value);
+      this.fog.density += (Math.sqrt(3) / vis) * Math.min(1, cd * 1.6);
+    } else this.atmo.uFogD.value = FOG_D;
     // Near/far follow the altitude: see the curved horizon from orbit and
     // keep depth precision with a slightly larger near plane up there.
     if (camera instanceof THREE.PerspectiveCamera) {
@@ -261,10 +289,19 @@ export class Environment {
     }
     if (this.shadowsOn) this.placeSun(focus, h);
     this.space.update(time);
+    this.districts.update(camera.position);
     this.street.update(camera.position);
     this.destruction.update(dt, time, camera.position);
     this.landmarks.update(dt, time, camera.position, this.fx);
     this.fx.flush();
+  }
+
+  /**
+   * A hero flying at (x, y, z) with velocity (vx, vy, vz): carves a tunnel
+   * through any cloud it crosses fast. Returns the cloud density there (0..1).
+   */
+  cloudTouch(key: object, x: number, y: number, z: number, vx: number, vy: number, vz: number, dt: number): number {
+    return this.disposed ? 0 : this.clouds.touch(key, x, y, z, vx, vy, vz, dt);
   }
 
   /** Expanding ripple rings (+ a little spray) where something hits the water. */
@@ -324,10 +361,12 @@ export class Environment {
       if (m.material) for (const mm of Array.isArray(m.material) ? m.material : [m.material]) mats.add(mm);
       if (o instanceof THREE.InstancedMesh) o.dispose();
       if (o instanceof THREE.DirectionalLight) o.shadow.dispose();
+      if (typeof o.userData.dispose === "function") o.userData.dispose(); // e.g. water reflection target
     });
     for (const g of geos) g.dispose();
     for (const m of mats) m.dispose();
     this.fx.dispose();
+    this.clouds.dispose();
     this.envTarget?.dispose();
     this.envTarget = null;
     this.root.clear();
@@ -337,6 +376,7 @@ export class Environment {
 
   private setGlows(root: number, visible: boolean, dy: number) {
     this.roofs.setStructure(root, visible, dy);
+    this.districts.setStructure(root, visible, dy);
     const list = this.glowsByRoot.get(root);
     if (!list) return;
     const arr = this.glows.instanceMatrix.array as Float32Array;
@@ -416,26 +456,42 @@ export class Environment {
             float sp = stSpaceK(alt);
             float sd = dot(d, uSunDir);
             float cloudK = 1.0 - smoothstep(350.0, 950.0, alt);
-            if (d.y > 0.0 && cloudK > 0.0) {
-              // Soft drifting clouds on a virtual plane, lit from the sun side.
-              vec2 uv = d.xz / (d.y + 0.1) * 1.3 + vec2(uTime * 0.004, uTime * 0.0016);
-              float c = stFbm(uv * 1.2 + 3.0);
-              c = smoothstep(0.5, 0.78, c) * smoothstep(0.02, 0.2, d.y);
-              vec3 cc = mix(vec3(0.55, 0.5, 0.52), vec3(1.0, 0.76, 0.52), 0.25 + 0.75 * pow(max(sd, 0.0), 4.0));
-              col = mix(col, cc, c * 0.7 * cloudK);
+            if (d.y > 0.0 && d.y < 0.2 && cloudK > 0.0) {
+              // Distant cumulus banks low over the horizon, beyond the real
+              // 3D cloud field (clouds.ts) that fills the sky above ~8 deg.
+              vec2 uv = d.xz / (d.y + 0.02) * 0.22 + vec2(uTime * 0.0006, uTime * 0.0002);
+              float c = stFbm(uv * 1.4 + 3.0);
+              float lo = stNoise(vec2(atan(d.z, d.x) * 9.0, 1.7));
+              c = smoothstep(0.52, 0.72, c + lo * 0.12) * smoothstep(0.004, 0.03, d.y) * (1.0 - smoothstep(0.09, 0.18, d.y));
+              float lit = 0.5 + 0.5 * stFbm(uv * 3.1 + 7.0);
+              vec3 cc = mix(vec3(0.42, 0.42, 0.48), vec3(1.25, 0.97, 0.72), lit * (0.45 + 0.55 * pow(max(sd, 0.0), 3.0)));
+              col = mix(col, stFog(cc, cameraPosition + d * 6000.0), c * 0.85 * cloudK);
             }
             float dip = stDip(alt);
             float y = (d.y + dip) / (1.0 + dip);
             if (alt > 650.0 && y > -0.01) {
               col += stStars(d, uTime) * smoothstep(650.0, 1500.0, alt) * smoothstep(-0.005, 0.07, y);
             }
-            // Sun disk + halo: sharper and whiter above the atmosphere.
-            float r0 = mix(0.99984, 0.999885, sp);
-            float r1 = mix(0.99992, 0.999905, sp);
-            col += mix(vec3(1.0, 0.86, 0.62), vec3(1.0, 0.96, 0.9), sp) * smoothstep(r0, r1, sd) * mix(8.0, 18.0, sp);
+            // Sun disc (~0.6 deg), limb-darkened and anti-aliased, in HDR so
+            // only the disc itself crosses the bloom knee. The angle comes
+            // from the chord length: acos() is too coarse this close to 1.
+            float th = 2.0 * asin(min(1.0, 0.5 * length(d - uSunDir)));
+            float u = th / mix(0.0105, 0.0085, sp);
+            float aa = max(fwidth(u), 0.02);
+            float disc = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, u);
+            if (disc > 0.0) {
+              float uc = min(u, 1.0);
+              float mu = sqrt(max(0.0, 1.0 - uc * uc));
+              // darker and redder toward the limb, like the photosphere
+              vec3 limb = vec3(1.0) - vec3(0.42, 0.55, 0.72) * (1.0 - mu);
+              vec3 dc = mix(vec3(1.0, 0.9, 0.74), vec3(1.0, 0.97, 0.93), sp);
+              col = mix(col, dc * limb * mix(42.0, 70.0, sp), disc);
+            }
+            // Corona: tight forward-scattering glow hugging the disc.
             float sdp = max(sd, 0.0);
-            col += vec3(1.0, 0.7, 0.4) * pow(sdp, 1500.0) * 0.6 * (1.0 - sp);
-            col += vec3(1.0, 0.92, 0.8) * (pow(sdp, 5000.0) * 2.0 + pow(sdp, 250.0) * 0.12) * sp;
+            vec3 auC = mix(vec3(1.0, 0.82, 0.6), vec3(1.0, 0.93, 0.85), sp);
+            col += auC * (pow(sdp, 2500.0) * 2.0 + pow(sdp, 320.0) * 0.3) * (1.0 - 0.6 * sp);
+            col += vec3(1.0, 0.92, 0.8) * pow(sdp, 5000.0) * 1.5 * sp;
           }
           gl_FragColor = vec4(col, 1.0);
           #include <colorspace_fragment>
@@ -479,6 +535,8 @@ export class Environment {
     shader.uniforms.uFogD = a.uFogD;
     shader.uniforms.uAlt = a.uAlt;
     shader.uniforms.uTime = a.uTime;
+    // Moving cloud shadows on the sunlight (terrain and buildings both use vStPos).
+    bindCloudShadow(shader, "vStPos");
   }
 
   private buildTerrain(spacing: number): THREE.Mesh {
@@ -600,6 +658,12 @@ export class Environment {
             #if defined( RE_IndirectDiffuse )
               vec3 stNd = normalize(vStNrm);
               irradiance = mix(irradiance, vec3(0.2, 0.28, 0.42) * (0.6 - 0.4 * stNd.y) + vec3(0.05), stSpK);
+            #endif
+            #if defined( RE_IndirectSpecular )
+              // The hemisphere light already supplies the sky fill: keep only a
+              // little of the env map's diffuse share so sun shadows on walls
+              // and roofs are as deep as on the ground (reflections unchanged).
+              iblIrradiance *= 0.3;
             #endif
           }`,
         )

@@ -75,8 +75,12 @@ building, rooftop, the Apex Tower, the bridge and the island fort are solid.
   damage. Ram heroes and machines, and a car that takes too much damage explodes. Wrecks come
   back after 40 seconds.
 - **Traffic.** 24 cars drive the streets on their own: they keep to the right-hand lane, turn at
-  intersections and brake for cars and people in front of them. Crash into them, blow them up or
-  pull out the driver and take the car (G).
+  intersections, stop at red lights and brake for cars and people in front of them. Crash into
+  them, blow them up or pull out the driver and take the car (G, from up to 7 m away). Cars are
+  solid to each other: your car bounces off the ones you hit.
+- **Traffic lights.** The server runs the lights from the match clock, and every player's lamps
+  use the same clock, so everyone sees the colours the cars obey. Cars stop at the line on red (and
+  on amber if they can stop in time) and queue behind each other.
 - **Pedestrians.** People walk the sidewalks and cross at corners. Fights and explosions make
   them run. They can be hurt and killed by any attack or a speeding car; new people show up later
   out of sight.
@@ -84,11 +88,24 @@ building, rooftop, the Apex Tower, the bridge and the island fort are solid.
   Silver Falls pouring into a river canyon, pine hills and Mirror Lake in the west, the Downs wind
   farm in the south, and Sunset Beach with the Beacon Point lighthouse on the east coast. Three
   highways lead out of the city.
+- **Districts.** Five built-up areas outside the core, all with solid, destructible buildings:
+  Northgate (towers and an arena), the Foundry industrial zone, Sunset Port (a container ship,
+  gantry cranes and a container yard), Pinewood Heights (a suburb of houses) and Coast Airfield
+  (runway, terminal, hangars and airliners).
+- **Sky and space.** 3D cumulus clouds drift over the map and cast moving shadows. Fly into one
+  and the view whites out; fly through fast and you punch a tunnel that slowly fills back in. In
+  orbit: gold-foil relay satellites, a survey telescope, a power truss whose solar arrays track
+  the sun, a tumbling spent stage, and starships with flashing thrusters.
+- **Water.** Lakes and the bay mirror the city (planar reflection, Medium and High). The sea gets
+  whitecaps where the waves fold, and sunlight caustics ripple over the shallow bed. Cars float and
+  bob; a car that fills with water sinks instead of exploding.
+- **Rendering.** ACES filmic tone mapping, a real sun disc with a blue sky around it, bloom only
+  on things that glow, ambient occlusion and soft shadows (Medium and High), and a rim light that
+  outlines heroes, machines and cars. Low quality keeps none of the extra passes.
 - **City detail.** Traffic signals that cycle red, amber and green, stop signs, street-name signs,
   sidewalk trees, benches, hydrants and bus shelters. Asphalt has patches, cracks, manholes and
   crosswalks. Building windows have depth, frames and sills, and rooftops have parapets,
-  air-conditioning units, water tanks and antenna masts. The signals are for looks only: traffic
-  doesn't stop at red.
+  air-conditioning units, water tanks and antenna masts.
 - **Explosions.** A white flash, a shockwave that bends the view, a fireball rolling into black
   smoke, a dust ring, flying rock debris, embers and a smoke column that lingers. Wrecked cars keep
   burning. Thrusters kick up dust or spray when hovering low.

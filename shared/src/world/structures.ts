@@ -14,7 +14,9 @@ export interface StructureInfo {
 
 /** Height of the rubble stump left after a collapse. */
 export function rubbleTop(root: Box): number {
-  return root.minY + Math.max(5, Math.min(18, (root.maxY - root.minY) * 0.16));
+  const h = root.maxY - root.minY;
+  // Small buildings (houses) leave a low heap instead of a 5 m stump.
+  return root.minY + Math.max(h < 9 ? h * 0.45 : 5, Math.min(18, h * 0.16));
 }
 
 let cache: { byBox: Int32Array; list: Map<number, StructureInfo> } | null = null;

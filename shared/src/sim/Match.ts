@@ -2147,7 +2147,7 @@ export class Match {
         }
       }
     }
-    if (v.hp <= 0) this.wreckVehicle(v, by);
+    if (v.hp <= 0) this.wreckVehicle(v, by, v.body.inWater);
   }
 
   private knockCar(v: SimVehicle | undefined, x: number, y: number, z: number, by: string) {
@@ -2175,7 +2175,7 @@ export class Match {
     if (len3(ix, iy, iz) > 4) v.ai = null;
   }
 
-  private wreckVehicle(v: SimVehicle, by: string) {
+  private wreckVehicle(v: SimVehicle, by: string, flooded = false) {
     if (v.wrecked) return;
     v.wrecked = true;
     v.hp = 0;
@@ -2183,6 +2183,12 @@ export class Match {
     const driver = v.driver ? this.heroes.get(v.driver) : undefined;
     if (driver) this.ejectDriver(driver, true);
     const b = v.body;
+    if (flooded) {
+      // a car that fills with water just goes under: no fire, no blast
+      this.emit({ t: "car", car: v.id, what: "flood", id: by, x: b.x, y: b.y, z: b.z, amount: 0 });
+      v.awake = true;
+      return;
+    }
     this.emit({ t: "car", car: v.id, what: "explode", id: by, x: b.x, y: b.y + 0.8, z: b.z, amount: 0 });
     // The fuel tank goes up: the wreck jumps and everything nearby gets hurt.
     knockVehicle(b, this.rng.range(-3, 3), 11, this.rng.range(-3, 3), this.rng.range(-1, 1));
@@ -2207,7 +2213,7 @@ export class Match {
         }
       } else if (v.awake) {
         const input = v.ai && !v.wrecked ? this.driveTraffic(v, v.ai, dt) : NO_DRIVE;
-        const st = stepVehicle(b, input, this.world, dt);
+        const st = stepVehicle(b, input, this.world, dt, v.wrecked);
         const impact = Math.max(st.crash, st.landed - 12);
         if (impact > 10 && !v.wrecked) {
           this.damageVehicle(v.id, impact * 2.2, v.lastBy);
@@ -2215,7 +2221,8 @@ export class Match {
           scare(this.civs, b.x, b.z, 22, this.cityRng);
           v.ai = null;
         }
-        if (b.inWater && !v.wrecked) this.damageVehicle(v.id, 25 * dt, v.lastBy);
+        // Afloat, a car slowly takes on water (~25 s) before it floods and sinks.
+        if (b.inWater && !v.wrecked) this.damageVehicle(v.id, 10 * dt, v.lastBy);
         const moving = Math.hypot(b.vx, b.vy, b.vz) > 0.25 || !b.onGround;
         v.restT = moving ? 0 : v.restT + dt;
         if (b.flipped && !v.wrecked && v.restT > 5) uprightVehicle(b);
@@ -2357,7 +2364,7 @@ export class Match {
       for (const m of this.machines.values()) if (m.y - b.y < 4) test(m.x, m.z, m.cfg.radius, m.cfg.radius);
       out.gap = gap;
       out.side = gapSide;
-    });
+    }, this.match.elapsed);
   }
 
   private damageCiv(idx: number, amount: number, by: string, x: number, y: number, z: number) {

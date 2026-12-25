@@ -15,6 +15,12 @@
 import * as THREE from "three";
 import { mergeGeometries, toCreasedNormals } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { fallbackEnv } from "../heroes/env";
+import { addRim } from "../engine/rim";
+import { WORLD, isWater } from "@st/shared";
+import { swellAt, type SwellSample } from "../world/water";
+import { terrainHeight } from "../world/terrain";
+
+const _swell: SwellSample = { h: 0, sx: 0, sz: 0 };
 
 export interface CarVisual {
   x: number;
@@ -573,6 +579,10 @@ export class VehicleFleet {
   private readonly damage: Float32Array;
   private readonly dirty: Uint8Array; // 1 pose, 2 state, 4 wheels
   private readonly carM: Float32Array;
+  /** 1 while car i floats on open water (it rides the rendered waves). */
+  private readonly afloat: Uint8Array;
+  /** Water is flat on low quality: no bobbing. */
+  waves = true;
   private anyDirty = true;
   private stateDirty = true;
   private readonly cand: Array<{ i: number; d: number }> = [];
@@ -580,6 +590,7 @@ export class VehicleFleet {
   constructor(colors: number[], quality: Quality, envMap?: THREE.Texture | null) {
     const n = Math.max(1, colors.length);
     this.n = n;
+    this.waves = quality !== "low";
     this.root.name = "VehicleFleet";
     const G = buildGeoms(quality);
     const env = envMap ?? fallbackEnv();
@@ -606,10 +617,10 @@ export class VehicleFleet {
     this.state.setUsage(THREE.DynamicDrawUsage);
     for (const g of [bodyG, glassG, lightG]) g.setAttribute("aState", this.state);
 
-    const bm = bodyMaterial(env);
+    const bm = addRim(bodyMaterial(env), 0.32);
     const gm = glassMaterial(env);
     const lm = lightMaterial();
-    const wm = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.45, envMap: env, envMapIntensity: 0.8 });
+    const wm = addRim(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.45, envMap: env, envMapIntensity: 0.8 }), 0.2);
     this.mats.push(bm, gm, lm, wm);
     this.body = new THREE.InstancedMesh(bodyG, bm, n);
     this.glass = new THREE.InstancedMesh(glassG, gm, n);
@@ -668,6 +679,7 @@ export class VehicleFleet {
     this.damage = new Float32Array(n);
     this.dirty = new Uint8Array(n).fill(7);
     this.carM = new Float32Array(n * 16);
+    this.afloat = new Uint8Array(n);
   }
 
   /** Store pose / state for car i (cheap; matrices are written in update()). */
@@ -718,11 +730,27 @@ export class VehicleFleet {
       const fl = this.flags[i];
       const hidden = (fl & 1) !== 0;
       const o = i * 6;
+      const p = this.pose;
       if (d & 1) {
+        const y = p[o + 1];
+        const wy = WORLD.WATER_Y;
+        this.afloat[i] = this.waves && !hidden && y < wy + 0.05 && y > wy - 1.4 && terrainHeight(p[o], p[o + 2]) < wy - 0.3 ? 1 : 0;
+      }
+      const bob = this.afloat[i] === 1;
+      if ((d & 1) || bob) {
         if (hidden) {
           _mat.copy(_zero);
+        } else if (bob) {
+          // Ride the swell: lift with the wave height, pitch / roll with its slope
+          // (a little less than the water itself: the hull spans several metres).
+          swellAt(p[o], p[o + 2], time, _cam.x, _cam.z, _swell);
+          const yaw = p[o + 3];
+          const along = -Math.sin(yaw) * _swell.sx - Math.cos(yaw) * _swell.sz;
+          const across = Math.cos(yaw) * _swell.sx - Math.sin(yaw) * _swell.sz;
+          _eu.set(p[o + 4] + Math.atan(along * 0.75), yaw, p[o + 5] + Math.atan(across * 0.75), "YXZ");
+          _rot.makeRotationFromEuler(_eu);
+          _mat.makeTranslation(p[o], p[o + 1] + _swell.h * 0.85, p[o + 2]).multiply(_pivA).multiply(_rot).multiply(_pivB);
         } else {
-          const p = this.pose;
           _eu.set(p[o + 4], p[o + 3], p[o + 5], "YXZ");
           _rot.makeRotationFromEuler(_eu);
           _mat.makeTranslation(p[o], p[o + 1], p[o + 2]).multiply(_pivA).multiply(_rot).multiply(_pivB);
@@ -740,8 +768,8 @@ export class VehicleFleet {
         for (let k = 0; k < 4; k++) this.wheels.setColorAt(i * 4 + k, _c.setRGB(w, w, w));
         if (this.wheels.instanceColor) this.wheels.instanceColor.needsUpdate = true;
       }
-      // wheels: rewrite when the car moved / steered, or while rolling nearby
-      let wd = (d & 5) !== 0;
+      // wheels: rewrite when the car moved / steered / bobbed, or while rolling nearby
+      let wd = (d & 5) !== 0 || bob;
       const sp = this.speed[i];
       if (!hidden && Math.abs(sp) > 0.05) {
         const dx = this.pose[o] - _cam.x;
@@ -797,6 +825,8 @@ export class VehicleFleet {
       if (fl & 1) continue;
       if (!(fl & 2) && this.damage[i] < 0.7) continue;
       const o = i * 6;
+      // nothing burns under water
+      if (this.pose[o + 1] < WORLD.WATER_Y + 0.2 && isWater(this.pose[o], this.pose[o + 2])) continue;
       const dx = this.pose[o] - _cam.x;
       const dy = this.pose[o + 1] - _cam.y;
       const dz = this.pose[o + 2] - _cam.z;

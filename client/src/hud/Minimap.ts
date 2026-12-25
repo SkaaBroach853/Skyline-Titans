@@ -1,6 +1,6 @@
 // Rotating minimap: a pre-rendered city plan (streets, buildings by height,
 // water, park, hills, the outer regions, highways and landmarks) with live markers for heroes, machines and the boss.
-import { LIGHTHOUSE, OBSERVATORY, FALLS, ROAD_HALF, WORLD, getCity, getRoads, groundHeight, turbineSites } from "@st/shared";
+import { LIGHTHOUSE, OBSERVATORY, FALLS, PAVE, ROAD_HALF, WORLD, getCity, getRoads, groundHeight, turbineSites } from "@st/shared";
 import { outerMapColor } from "../world/outer";
 
 const PX_PER_M = 0.5;
@@ -52,6 +52,24 @@ function baseMap(): HTMLCanvasElement {
   g.beginPath();
   g.ellipse(toPx(city.lake.x), toPx(city.lake.z), city.lake.rx * PX_PER_M, city.lake.rz * PX_PER_M, 0, 0, Math.PI * 2);
   g.fill();
+  // District pavement (streets, yards, apron, runway, the arena pitch).
+  const paveCol: Record<number, string> = {
+    [PAVE.STREET]: "#4b5566",
+    [PAVE.CROSS]: "#4b5566",
+    [PAVE.LANE]: "#525b69",
+    [PAVE.WALK]: "#3a4250",
+    [PAVE.YARD]: "#3e4652",
+    [PAVE.APRON]: "#434b57",
+    [PAVE.PARKING]: "#39414d",
+    [PAVE.RUNWAY]: "#5a6270",
+    [PAVE.TAXI]: "#4f5764",
+    [PAVE.PITCH]: "#2f6a34",
+  };
+  const pv = [...city.districts.pave].sort((a, b) => (a.k === PAVE.WALK || a.k === PAVE.YARD || a.k === PAVE.APRON ? 0 : 1) - (b.k === PAVE.WALK || b.k === PAVE.YARD || b.k === PAVE.APRON ? 0 : 1));
+  for (const q of pv) {
+    g.fillStyle = paveCol[q.k] ?? "#444c58";
+    g.fillRect(toPx(q.x0), toPx(q.z0), Math.max(1, (q.x1 - q.x0) * PX_PER_M), Math.max(1, (q.z1 - q.z0) * PX_PER_M));
+  }
   // Streets
   g.fillStyle = "#4b5566";
   for (const s of city.streets) {
@@ -60,7 +78,8 @@ function baseMap(): HTMLCanvasElement {
   }
   // Buildings, brighter when taller
   // (The orbital station floats high above the park; it is not drawn on the city map.)
-  const boxes = city.boxes.filter((b) => b.kind !== "station" && b.kind !== "solid").sort((a, b) => a.maxY - b.maxY);
+  // District colliders (arena stands, containers, tanks, the freighter) are drawn too.
+  const boxes = city.boxes.filter((b) => b.kind !== "station" && (b.kind !== "solid" || b.id >= city.districts.firstBox)).sort((a, b) => a.maxY - b.maxY);
   for (const b of boxes) {
     const t = Math.min(1, b.maxY / 200);
     const l = Math.round(70 + t * 120);

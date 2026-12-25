@@ -44,7 +44,7 @@ export class RoofProps {
 
     for (const b of boxes) {
       if (b.kind !== "building" && b.kind !== "setback") continue;
-      if (b.style === 6) continue; // Apex Tower keeps its crown
+      if (b.style === 6 || b.style === 16) continue; // Apex Tower keeps its crown; houses have pitched roofs (districts.ts)
       const root = structureOf(b.id);
       if (root < 0) continue;
       // Skip roofs that carry another box (setback above).

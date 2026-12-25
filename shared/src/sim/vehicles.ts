@@ -22,11 +22,13 @@ export const VEHICLE = {
   HP: 260,
   /** Knockback divisor (heroes are ~1). */
   MASS: 1.6,
-  ENTER_RANGE: 5.5,
+  ENTER_RANGE: 7,
   /** Seconds a wreck burns before the car is replaced at its parking spot. */
   RESPAWN: 40,
   /** Minimum speed (m/s) at which a car hurts what it runs into. */
   RAM_SPEED: 11,
+  /** How deep an intact car rides in water (m of the body below the surface). */
+  FLOAT_DRAFT: 0.55,
 } as const;
 
 export interface VehicleBody {
@@ -84,7 +86,26 @@ export function forwardSpeed(v: VehicleBody): number {
 
 const contacts: MoveContacts = { ground: false, ceiling: false, wallNX: 0, wallNZ: 0, wallTop: 0 };
 
-export function stepVehicle(v: VehicleBody, input: DriveInput, world: CollisionWorld, dt: number): VehicleStep {
+/**
+ * Archimedes for a car in water: lift grows with how deep the body is
+ * submerged, so an intact car settles riding low (FLOAT_DRAFT) and bobs; a
+ * wreck has flooded and sinks slowly. Returns the submerged depth (m).
+ */
+export function vehicleBuoyancy(v: VehicleBody, world: CollisionWorld, g: number, dt: number, sinking: boolean): number {
+  if (world.ground(v.x, v.z) > WORLD.WATER_Y - 0.3) return 0;
+  const sub = clamp(WORLD.WATER_Y - v.y, 0, VEHICLE.HEIGHT);
+  if (sub <= 0) return 0;
+  v.vy += g * (sub / VEHICLE.FLOAT_DRAFT) * (sinking ? 0.3 : 1) * dt;
+  // Water drag: strong vertically (a damped bob), lighter sideways so a car coasts and drifts.
+  v.vy *= Math.exp(-2.4 * dt * (sub / VEHICLE.HEIGHT + 0.3));
+  const kh = Math.exp(-1.6 * dt);
+  v.vx *= kh;
+  v.vz *= kh;
+  return sub;
+}
+
+/** sinking: the car is a wreck (it floods instead of floating). */
+export function stepVehicle(v: VehicleBody, input: DriveInput, world: CollisionWorld, dt: number, sinking = false): VehicleStep {
   const out: VehicleStep = { crash: 0, landed: 0 };
   if (!(dt > 0)) return out;
   dt = Math.min(dt, 0.1);
@@ -140,13 +161,7 @@ export function stepVehicle(v: VehicleBody, input: DriveInput, world: CollisionW
   // Gravity, water
   const g = PHYS.GRAVITY * gravityScale(v.y);
   v.vy -= g * dt;
-  const water = world.ground(v.x, v.z) < WORLD.WATER_Y - 0.3 && v.y < WORLD.WATER_Y - 0.2;
-  v.inWater = water;
-  if (water) {
-    v.vy = Math.max(v.vy, -2.5);
-    v.vx *= Math.exp(-2 * dt);
-    v.vz *= Math.exp(-2 * dt);
-  }
+  v.inWater = vehicleBuoyancy(v, world, g, dt, sinking) > 0.2;
   v.vy = Math.max(v.vy, -PHYS.MAX_FALL);
 
   const vyBefore = v.vy;
@@ -191,6 +206,17 @@ export function stepVehicle(v: VehicleBody, input: DriveInput, world: CollisionW
     v.roll += v.rollRate * dt;
     v.pitchRate *= Math.max(0, 1 - 0.3 * dt);
     v.rollRate *= Math.max(0, 1 - 0.3 * dt);
+  }
+  // Afloat: the water rights the car (unless it is on its roof) and damps any tumble.
+  if (v.inWater && !v.onGround) {
+    const kr = Math.exp(-4 * dt);
+    v.pitchRate *= kr;
+    v.rollRate *= kr;
+    if (!v.flipped) {
+      const k = Math.min(1, dt * 2);
+      v.pitch -= wrapAngle(v.pitch) * k;
+      v.roll -= wrapAngle(v.roll) * k;
+    }
   }
   if (v.y > WORLD.CEILING) {
     v.y = WORLD.CEILING;

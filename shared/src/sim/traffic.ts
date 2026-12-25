@@ -5,7 +5,7 @@
 // knocked over, blown up or hijacked like any other car.
 import { WORLD } from "../constants";
 import { clamp, wrapAngle, type Rng } from "../math";
-import { getCity, isWater } from "../world/city";
+import { getCity, groundHeight, isWater } from "../world/city";
 import type { DriveInput, VehicleBody } from "./vehicles";
 import { forwardSpeed, parkingSpots } from "./vehicles";
 
@@ -21,6 +21,49 @@ export const TRAFFIC = {
   /** Seconds an abandoned / knocked traffic car waits before it is recycled. */
   RECYCLE: 25,
 } as const;
+
+/**
+ * Traffic signals. Both the server (traffic AI) and the client (lamp shader in
+ * world/street.ts) derive the lights from the synced match clock, so every
+ * player sees the same colours the cars obey.
+ */
+export const SIGNAL = {
+  /** Seconds for one full cycle. */
+  PERIOD: 28,
+  /** Fraction of a half-cycle... phase < GREEN is green, < AMBER amber, else red. */
+  GREEN: 0.42,
+  AMBER: 0.5,
+  /** Intersections within this distance of the centre (on both axes) have lights. */
+  RANGE: 320,
+  /** Stop line: distance from the intersection centre to a stopped car's centre. */
+  STOP_LINE: 14.5,
+} as const;
+
+function fract(x: number) {
+  return x - Math.floor(x);
+}
+
+/** Intersection at (X, Z) has traffic lights (same rule the client uses to build them). */
+export function hasSignal(X: number, Z: number): boolean {
+  if (Math.max(Math.abs(X), Math.abs(Z)) > SIGNAL.RANGE) return false;
+  const p = getCity().park;
+  if (X > p.minX - 9 && X < p.maxX + 9 && Z > p.minZ - 9 && Z < p.maxZ + 9) return false;
+  return Math.abs(groundHeight(X, Z)) < 0.25;
+}
+
+/** Per-intersection phase offset (0..1); the GLSL in street.ts uses the same formula. */
+export function signalOffset(X: number, Z: number): number {
+  const cx = Math.round(X / WORLD.BLOCK);
+  const cz = Math.round(Z / WORLD.BLOCK);
+  return fract(cx * 0.618034 + cz * 0.414214);
+}
+
+/** Light shown to traffic travelling along X (alongX) or Z: 0 green, 1 amber, 2 red. */
+export function signalState(X: number, Z: number, t: number, alongX: boolean): 0 | 1 | 2 {
+  let ph = fract(t / SIGNAL.PERIOD + signalOffset(X, Z));
+  if (alongX) ph = fract(ph + 0.5);
+  return ph < SIGNAL.GREEN ? 0 : ph < SIGNAL.AMBER ? 1 : 2;
+}
 
 /** Directions on the grid: +X, +Z, -X, -Z. */
 const DX = [1, 0, -1, 0];
@@ -150,7 +193,14 @@ export interface Blocker {
  * One driving decision. `blockedAhead(fx, fz, reach, shift, out)` fills `out`
  * for the car's path, also checking the path shifted `shift` m to the left.
  */
-export function trafficDrive(ai: TrafficAI, b: VehicleBody, rng: Rng, dt: number, blockedAhead: (fx: number, fz: number, reach: number, shift: number, out: Blocker) => void): DriveInput {
+export function trafficDrive(
+  ai: TrafficAI,
+  b: VehicleBody,
+  rng: Rng,
+  dt: number,
+  blockedAhead: (fx: number, fz: number, reach: number, shift: number, out: Blocker) => void,
+  sigT = -1,
+): DriveInput {
   while (ai.wps.length < 10) planNode(ai, rng);
   const fx = -Math.sin(b.yaw);
   const fz = -Math.cos(b.yaw);
@@ -189,13 +239,19 @@ export function trafficDrive(ai: TrafficAI, b: VehicleBody, rng: Rng, dt: number
   if (bend > 0.5 && toCorner < 26) target = Math.min(target, TRAFFIC.TURN_SPEED + toCorner * 0.3);
   if (Math.abs(err) > 0.6) target = Math.min(target, TRAFFIC.TURN_SPEED);
   const fwd = forwardSpeed(b);
+  // traffic lights: stop at the line on red, and on amber if there is room to stop
+  const red = sigT >= 0 ? redLightAhead(b, fx, fz, sigT, fwd) : Infinity;
+  if (red < Infinity) target = Math.min(target, Math.max(0, red * 0.55 - 0.3));
+  // queueing at a red light (or behind cars that are): never try to pull out
+  const queued = sigT >= 0 && red < 75;
   // brake for whatever is in front: roughly a 1.4 s gap plus a few metres
   const reach = 9 + Math.max(0, fwd) * 1.4;
   blockedAhead(fx, fz, reach, ai.nudge, _blk);
   const gap = _blk.gap;
   if (gap < reach) target = Math.min(target, Math.max(0, (gap - 6) * 0.7));
   // stopped behind something that does not move off: wait, then edge out around it
-  if (gap < reach && fwd < 1.5) ai.blockT += dt;
+  if (queued) ai.blockT = 0;
+  else if (gap < reach && fwd < 1.5) ai.blockT += dt;
   else ai.blockT = Math.max(0, ai.blockT - dt * 0.5);
   if (ai.blockT > 2.5) {
     // pull out on the side away from the obstacle (left if it is dead ahead)
@@ -216,8 +272,45 @@ export function trafficDrive(ai: TrafficAI, b: VehicleBody, rng: Rng, dt: number
   if (target < 0.5) _in.throttle = fwd > 0.4 ? -1 : 0;
   else _in.throttle = clamp((target - fwd) * 0.35, -1, 1);
   // not moving although nothing is in the way: count it so the caller can recycle the car
-  ai.stuckT = fwd < 0.5 && target > 2 ? ai.stuckT + dt : gap < reach ? ai.stuckT + dt * 0.25 : 0;
+  ai.stuckT = queued ? 0 : fwd < 0.5 && target > 2 ? ai.stuckT + dt : gap < reach ? ai.stuckT + dt * 0.25 : 0;
   return _in;
+}
+
+/**
+ * Distance (m) the car may still roll before its stop line if the next
+ * intersection ahead shows red (or an amber it can stop for); Infinity if it
+ * may go. Only applies while the car is driving straight along a street.
+ */
+export function redLightAhead(b: VehicleBody, fx: number, fz: number, t: number, fwd: number): number {
+  const alongX = Math.abs(fx) > Math.abs(fz);
+  const dirA = alongX ? fx : fz;
+  // heading must be close to the street axis (not mid-turn)
+  if (Math.abs(dirA) < 0.9) return Infinity;
+  const s = streets();
+  const pos = alongX ? b.x : b.z;
+  const cross = alongX ? b.z : b.x;
+  // the street we are on
+  let lane = s[0];
+  for (const v of s) if (Math.abs(v - cross) < Math.abs(lane - cross)) lane = v;
+  if (Math.abs(lane - cross) > 8) return Infinity;
+  // next intersection ahead whose stop line we have not passed
+  let next = NaN;
+  for (const v of s) {
+    const d = (v - pos) * Math.sign(dirA);
+    if (d > SIGNAL.STOP_LINE - 1.5 && (Number.isNaN(next) || d < (next - pos) * Math.sign(dirA))) next = v;
+  }
+  if (Number.isNaN(next)) return Infinity;
+  const X = alongX ? next : lane;
+  const Z = alongX ? lane : next;
+  if (!hasSignal(X, Z)) return Infinity;
+  const st = signalState(X, Z, t, alongX);
+  if (st === 0) return Infinity;
+  const left = Math.abs(next - pos) - SIGNAL.STOP_LINE;
+  // amber: carry on if braking (about 5 m/s²) would not stop us before the line
+  if (st === 1 && fwd > 0 && (fwd * fwd) / 10 > left) return Infinity;
+  // the light turned red with the car almost at the line: too late to stop safely
+  if (st === 2 && fwd > 0 && (fwd * fwd) / 18 > left + 1) return Infinity;
+  return Math.max(0, left);
 }
 
 /** Paint of traffic car k (palette index). */
