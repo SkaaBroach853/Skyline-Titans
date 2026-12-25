@@ -266,32 +266,45 @@ try {
   step("A flies to the park launch pad and rides it to orbit");
   {
     const pad = (await A.evaluate(() => window.__st.pads())).find((p) => p.id === 0);
-    await A.keyboard.press("KeyF");
+    // take off and climb above the rooftops so no tower is in the way
+    if ((await A.evaluate(() => window.__st.pos())).mode !== "fly") await A.keyboard.press("KeyF");
     await A.keyboard.down("Space");
-    await sleep(1200);
+    const tc = Date.now();
+    while (Date.now() - tc < 15000 && (await A.evaluate(() => window.__st.pos())).y < pad.y + 230) await sleep(150);
     await A.keyboard.up("Space");
     await A.keyboard.down("KeyW");
     await A.keyboard.down("ShiftLeft");
     let maxY = 0;
-    let landed = false;
+    let over = false;
+    let sprint = true;
     const t1 = Date.now();
-    while (Date.now() - t1 < 40000) {
+    while (Date.now() - t1 < 60000) {
       const p = await A.evaluate(() => window.__st.pos());
       maxY = Math.max(maxY, p.y);
-      const d = Math.hypot(pad.x - p.x, pad.z - p.z);
-      if (!landed && d < 3) {
-        // Over the pad: stop and drop onto it.
-        await A.keyboard.up("KeyW");
-        await A.keyboard.up("ShiftLeft");
-        if (p.mode === "fly") await A.keyboard.press("KeyF");
-        landed = true;
-      } else if (!landed) {
-        await A.evaluate(([x, z]) => window.__st.face(x, z), [pad.x, pad.z]);
-        if (d < 40) await A.keyboard.up("ShiftLeft");
-      }
       if (p.y > 1500) break;
+      const d = Math.hypot(pad.x - p.x, pad.z - p.z);
+      await A.evaluate(([x, z]) => window.__st.face(x, z), [pad.x, pad.z]);
+      if (sprint && d < 90) {
+        await A.keyboard.up("ShiftLeft");
+        sprint = false;
+      }
+      // close in with short taps, then come straight down onto the pad
+      // (hovering low over it triggers the launch)
+      if (d < 30) {
+        await A.keyboard.up("KeyW");
+        if (d > 2) {
+          await A.keyboard.down("KeyW");
+          await sleep(d > 10 ? 160 : 70);
+          await A.keyboard.up("KeyW");
+        }
+        if (d < 6 && !over) {
+          await A.keyboard.down("ControlLeft");
+          over = true;
+        }
+      }
       await sleep(120);
     }
+    await A.keyboard.up("ControlLeft");
     await A.keyboard.up("KeyW");
     await A.keyboard.up("ShiftLeft");
     report.launchMaxAltitude = Math.round(maxY);

@@ -925,10 +925,17 @@ export class Game {
 
   private checkLaunchPad(wasAir: boolean) {
     const b = this.body;
-    if (this.launchCd > 0 || !b.onGround) return;
+    if (this.launchCd > 0) return;
+    // standing on the pad, or flying / hovering just above it
+    if (!b.onGround && b.mode !== "fly" && b.mode !== "air") return;
     const pad = padAt(b.x, b.y, b.z);
     if (!pad) return;
     void wasAir;
+    // the launch carries you: drop out of flight so the ride is not fought by the flight controls
+    if (b.mode === "fly") {
+      b.mode = "air";
+      this.flyRequested = false;
+    }
     applyLaunch(b, pad.path, pad.speed, pad.nudge);
     this.launchCd = 4;
     // Send the launch pose right away so the server sees us leave from the pad.

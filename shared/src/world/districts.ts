@@ -206,7 +206,7 @@ export function buildDistricts(add: AddDistrictBox, firstBox: number): DistrictL
   const grid = (y: number, xs: number[], zs: number[], xSpan: [number, number], zSpan: [number, number], skipX: (sx: number, z0: number, z1: number) => boolean, skipZ: (sz: number, x0: number, x1: number) => boolean) => {
     // N-S streets, split at every E-W street.
     for (const sx of xs) {
-      const cuts = [zSpan[0], ...zs.filter((z) => z > zSpan[0] && z < zSpan[1]), zSpan[1]];
+      const cuts = [zSpan[0], ...zs.filter((z) => z > zSpan[0] && z < zSpan[1]).sort((p, q) => p - q), zSpan[1]];
       for (let i = 0; i < cuts.length - 1; i++) {
         const a = cuts[i] + (i > 0 ? STREET_HALF : 0);
         const b = cuts[i + 1] - (i < cuts.length - 2 ? STREET_HALF : 0);
@@ -215,7 +215,7 @@ export function buildDistricts(add: AddDistrictBox, firstBox: number): DistrictL
       }
     }
     for (const sz of zs) {
-      const cuts = [xSpan[0], ...xs.filter((x) => x > xSpan[0] && x < xSpan[1]), xSpan[1]];
+      const cuts = [xSpan[0], ...xs.filter((x) => x > xSpan[0] && x < xSpan[1]).sort((p, q) => p - q), xSpan[1]];
       for (let i = 0; i < cuts.length - 1; i++) {
         const a = cuts[i] + (i > 0 ? STREET_HALF : 0);
         const b = cuts[i + 1] - (i < cuts.length - 2 ? STREET_HALF : 0);

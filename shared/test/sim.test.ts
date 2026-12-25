@@ -23,6 +23,7 @@ import {
   signalState,
   redLightAhead,
   newVehicleBody,
+  laneGraph,
 } from "../src/index";
 
 const world = getWorld();
@@ -260,13 +261,62 @@ test("traffic: AI cars drive the streets in their lane without piling up", () =>
   const moved = traffic.filter((v, k) => Math.hypot(v.body.x - start[k].x, v.body.z - start[k].z) > 60).length;
   assert.ok(moved >= TRAFFIC.COUNT - 2, `moved ${moved}/${TRAFFIC.COUNT}`);
   assert.ok(crashes <= 4, `crashes ${crashes}`);
-  // still on the road (close to a street centre line on one axis)
-  const s = getCity().streets;
+  // still on the road (close to a street of the lane graph)
   for (const v of traffic) {
     if (!v.ai) continue;
-    const off = Math.min(...s.map((q) => Math.min(Math.abs(v.body.x - q), Math.abs(v.body.z - q))));
-    assert.ok(off < WORLD.STREET / 2 + 1, `car ${v.id} off road by ${off.toFixed(1)}`);
+    const off = roadOffset(v.body.x, v.body.z);
+    assert.ok(off < WORLD.STREET / 2 + 1, `car ${v.id} off road by ${off.toFixed(1)} at ${v.body.x.toFixed(0)},${v.body.z.toFixed(0)}`);
   }
+});
+
+/** Distance from (x, z) to the nearest street centre line of the lane graph. */
+function roadOffset(x: number, z: number) {
+  let best = Infinity;
+  for (const n of laneGraph()) {
+    for (const m of n.nb) {
+      if (!m || m.id < n.id) continue;
+      const x0 = Math.min(n.x, m.x), x1 = Math.max(n.x, m.x);
+      const z0 = Math.min(n.z, m.z), z1 = Math.max(n.z, m.z);
+      const dx = x < x0 ? x0 - x : x > x1 ? x - x1 : 0;
+      const dz = z < z0 ? z0 - z : z > z1 ? z - z1 : 0;
+      best = Math.min(best, Math.hypot(dx, dz));
+    }
+  }
+  return best;
+}
+
+test("traffic: the district streets of Northgate and the Foundry join the city network", () => {
+  const g = laneGraph();
+  const north = g.filter((n) => n.z > 520 && n.nb.some(Boolean));
+  const south = g.filter((n) => n.z < -520 && n.nb.some(Boolean));
+  assert.ok(north.length >= 12, `Northgate intersections ${north.length}`);
+  assert.ok(south.length >= 6, `Foundry intersections ${south.length}`);
+  // every district node can be reached from the city centre
+  const seen = new Set<number>();
+  const start = g.reduce((a, n) => (Math.hypot(n.x, n.z) < Math.hypot(a.x, a.z) && n.nb.some(Boolean) ? n : a));
+  const q = [start];
+  seen.add(start.id);
+  while (q.length) {
+    const n = q.pop()!;
+    for (const m of n.nb) if (m && !seen.has(m.id)) {
+      seen.add(m.id);
+      q.push(m);
+    }
+  }
+  for (const n of [...north, ...south]) assert.ok(seen.has(n.id), `node ${n.x},${n.z} unreachable`);
+  // and cars actually drive there
+  const m = new Match({ mode: "freeroam", difficulty: "medium", seed: 31 }, world);
+  let visited = 0;
+  const been = new Set<number>();
+  for (let i = 0; i < 30 * 150; i++) {
+    m.update(1 / 30);
+    if (i % 15) continue;
+    for (const v of m.vehicles) if (v.traffic && v.ai && (v.body.z > 520 || v.body.z < -520) && !been.has(v.id)) {
+      been.add(v.id);
+      visited++;
+    }
+  }
+  assert.ok(visited >= 3, `traffic cars that drove into the districts: ${visited}`);
 });
 
 test("traffic lights: cross streets alternate, and a car brakes for red at the stop line", () => {
@@ -314,7 +364,9 @@ test("traffic lights: the city's traffic stops at red and does not run it", () =
       const fz = -Math.cos(b.yaw);
       if (sp < 0.5 && redLightAhead(b, fx, fz, t, 0) < 4) waits++;
       // inside an intersection box while moving into it on a long-red light?
-      if (sp < 2) continue;
+      // only cars driving straight along a street (one turning inside the
+      // intersection has a diagonal heading and no single light applies)
+      if (sp < 2 || Math.max(Math.abs(b.vx), Math.abs(b.vz)) < 0.9 * sp) continue;
       const alongX = Math.abs(b.vx) > Math.abs(b.vz);
       for (const X of s) {
         if (Math.abs(b.x - X) > 7) continue;
@@ -332,7 +384,7 @@ test("traffic lights: the city's traffic stops at red and does not run it", () =
     }
   }
   assert.ok(waits > 30 * 5, `cars waited at red lights for ${(waits / 30).toFixed(1)} car-seconds`);
-  assert.ok(violations <= 30, `red-light running steps: ${violations}`);
+  assert.ok(violations <= 15, `red-light running steps: ${violations}`);
 });
 
 test("traffic: a hero can hijack a moving traffic car", () => {

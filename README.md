@@ -70,11 +70,13 @@ building, rooftop, the Apex Tower, the bridge and the island fort are solid.
   the way up (the ceiling is 4200 m). Above 1500 m the sky turns to stars, with satellites and
   starships in orbit. The orbital station floats at 2400 m above the park.
 - **Launch pads.** Step on the glowing pads in the park or on the Apex Tower roof to ride up to
-  the station. The return pad on the station deck brings you back to the park.
+  the station; flyers can simply hover low over a pad, no need to land. The return pad on the
+  station deck brings you back to the park.
 - **Cars.** All ~280 parked cars are drivable (G). They have suspension, drifting, nitro and
   damage. Ram heroes and machines, and a car that takes too much damage explodes. Wrecks come
   back after 40 seconds.
-- **Traffic.** 24 cars drive the streets on their own: they keep to the right-hand lane, turn at
+- **Traffic.** 32 cars drive the streets of the city, Northgate and the Foundry on their own (the
+  district streets join the city's grid, so cars drive in and out): they keep to the right-hand lane, turn at
   intersections, stop at red lights and brake for cars and people in front of them. Crash into
   them, blow them up or pull out the driver and take the car (G, from up to 7 m away). Cars are
   solid to each other: your car bounces off the ones you hit.

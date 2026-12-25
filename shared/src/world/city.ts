@@ -409,13 +409,19 @@ function launchPads(apex: { x: number; z: number }, boxes: Box[]): LaunchPad[] {
   ];
 }
 
-/** The pad a hero standing at (x, y, z) is on, if any. */
+/**
+ * The pad a hero at (x, y, z) is on, if any: standing on it, or flying /
+ * hovering low over it (flyers do not have to land first).
+ */
 export function padAt(x: number, y: number, z: number): LaunchPad | null {
   for (const p of getCity().pads) {
-    if (Math.abs(y - p.y) < 1.2 && Math.hypot(x - p.x, z - p.z) < p.r) return p;
+    if (y > p.y - 1.2 && y < p.y + PAD_HOVER && Math.hypot(x - p.x, z - p.z) < p.r) return p;
   }
   return null;
 }
+
+/** How high above a launch pad a hovering hero still triggers it (m). */
+export const PAD_HOVER = 4;
 
 /** Nearest street centre line coordinate to v. */
 export function nearestStreet(v: number): number {

@@ -5,13 +5,13 @@
 // knocked over, blown up or hijacked like any other car.
 import { WORLD } from "../constants";
 import { clamp, wrapAngle, type Rng } from "../math";
-import { getCity, groundHeight, isWater } from "../world/city";
+import { PAVE, getCity, groundHeight, isWater } from "../world/city";
 import type { DriveInput, VehicleBody } from "./vehicles";
 import { forwardSpeed, parkingSpots } from "./vehicles";
 
 export const TRAFFIC = {
   /** Cars that drive around the city on their own. */
-  COUNT: 24,
+  COUNT: 32,
   /** Lane centre offset from the street centre line (parked cars sit at ~7.6 m). */
   LANE: 3.6,
   CRUISE: 15,
@@ -70,9 +70,8 @@ const DX = [1, 0, -1, 0];
 const DZ = [0, 1, 0, -1];
 
 export interface TrafficAI {
-  /** Intersection the car is driving towards. */
-  i: number;
-  j: number;
+  /** Lane-graph node (intersection) the car is driving towards. */
+  node: number;
   /** Direction it is travelling in. */
   dir: number;
   /** Planned lane points (x, z pairs), consumed from the front. */
@@ -95,8 +94,8 @@ function streets() {
   return getCity().streets;
 }
 
-/** A street segment from intersection (i, j) one block in `dir` exists and is a real road. */
-export function segmentOk(i: number, j: number, dir: number): boolean {
+/** A street segment from core intersection (i, j) one block in `dir` exists and is a real road. */
+function coreSegmentOk(i: number, j: number, dir: number): boolean {
   const s = streets();
   const ni = i + DX[dir];
   const nj = j + DZ[dir];
@@ -109,72 +108,148 @@ export function segmentOk(i: number, j: number, dir: number): boolean {
   return !isWater(mx, mz);
 }
 
-/** Point on the right-hand lane: `along` metres past intersection (i, j) in `dir`. */
-function lanePoint(i: number, j: number, dir: number, along: number, out: number[]) {
-  const s = streets();
+/** An intersection of the road network and its neighbours in the four grid directions. */
+export interface LaneNode {
+  id: number;
+  x: number;
+  z: number;
+  nb: (LaneNode | null)[];
+}
+
+let graph: LaneNode[] | null = null;
+
+/**
+ * The drivable street network: the city grid plus the district street grids
+ * (Northgate, Foundry), which are read from the district paving so traffic
+ * follows exactly the streets that are drawn. District streets that stop
+ * short of the city's edge road are joined to it.
+ */
+export function laneGraph(): LaneNode[] {
+  if (graph) return graph;
+  const city = getCity();
+  const s = city.streets;
+  const nodes: LaneNode[] = [];
+  const add = (x: number, z: number) => {
+    const n: LaneNode = { id: nodes.length, x, z, nb: [null, null, null, null] };
+    nodes.push(n);
+    return n;
+  };
+  const link = (a: LaneNode, b: LaneNode) => {
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const d = Math.abs(dx) > Math.abs(dz) ? (dx > 0 ? 0 : 2) : dz > 0 ? 1 : 3;
+    a.nb[d] = b;
+    b.nb[(d + 2) % 4] = a;
+  };
+  // city grid
+  const core: LaneNode[][] = s.map((x) => s.map((z) => add(x, z)));
+  for (let i = 0; i < s.length; i++)
+    for (let j = 0; j < s.length; j++)
+      for (let d = 0; d < 2; d++) if (coreSegmentOk(i, j, d)) link(core[i][j], core[i + DX[d]][j + DZ[d]]);
+  // district grids: a node at every crossing, an edge along every street piece
+  const pave = city.districts.pave;
+  const half = WORLD.STREET / 2;
+  const nodeNear = (x: number, z: number, tol: number) => {
+    let best: LaneNode | null = null;
+    let bd = tol;
+    for (const n of nodes) {
+      const d = Math.hypot(n.x - x, n.z - z);
+      if (d < bd) {
+        bd = d;
+        best = n;
+      }
+    }
+    return best;
+  };
+  for (const r of pave) if (r.k === PAVE.CROSS) add((r.x0 + r.x1) / 2, (r.z0 + r.z1) / 2);
+  for (const r of pave) {
+    if (r.k !== PAVE.STREET) continue;
+    const ns = r.along === 1;
+    const c = ns ? (r.x0 + r.x1) / 2 : (r.z0 + r.z1) / 2;
+    const lo = (ns ? r.z0 : r.x0) - half;
+    const hi = (ns ? r.z1 : r.x1) + half;
+    // both ends must reach an intersection (dead-end stubs are left to parking)
+    const a = ns ? nodeNear(c, lo, 14) : nodeNear(lo, c, 14);
+    const b = ns ? nodeNear(c, hi, 14) : nodeNear(hi, c, 14);
+    if (!a || !b || a === b) continue;
+    if (Math.abs(ns ? a.x - b.x : a.z - b.z) > 1) continue;
+    link(a, b);
+  }
+  graph = nodes;
+  return graph;
+}
+
+/** Point on the right-hand lane: `along` metres past node `n` in `dir`. */
+function lanePoint(n: LaneNode, dir: number, along: number, out: number[]) {
   // right of heading (dx, dz) in three.js coords is (-dz, dx)
-  out.push(s[i] + DX[dir] * along - DZ[dir] * TRAFFIC.LANE, s[j] + DZ[dir] * along + DX[dir] * TRAFFIC.LANE);
+  out.push(n.x + DX[dir] * along - DZ[dir] * TRAFFIC.LANE, n.z + DZ[dir] * along + DX[dir] * TRAFFIC.LANE);
 }
 
 /** Choose the next direction at an intersection: mostly straight, never a U-turn unless forced. */
-function pickTurn(i: number, j: number, dir: number, rng: Rng): number {
+function pickTurn(n: LaneNode, dir: number, rng: Rng): number {
   const back = (dir + 2) % 4;
   const opts: number[] = [];
   for (let d = 0; d < 4; d++) {
-    if (d === back || !segmentOk(i, j, d)) continue;
+    if (d === back || !n.nb[d]) continue;
     opts.push(d);
     // straight ahead is three times as likely as a turn
     if (d === dir) opts.push(d, d);
   }
-  if (opts.length === 0) return segmentOk(i, j, back) ? back : dir;
+  if (opts.length === 0) return n.nb[back] ? back : dir;
   return opts[rng.int(0, opts.length - 1)];
 }
 
-/** Append the path through intersection (i, j) and point the car at the next one. */
+/** Append the path through the next intersection and point the car at the one after it. */
 function planNode(ai: TrafficAI, rng: Rng) {
-  const { i, j, dir } = ai;
-  const e = pickTurn(i, j, dir, rng);
-  const s = streets();
+  const g = laneGraph();
+  const n = g[ai.node];
+  const dir = ai.dir;
+  const e = pickTurn(n, dir, rng);
   const L = TRAFFIC.LANE;
   const stop = WORLD.STREET / 2 + 2;
   // entry, a rounded corner, exit
-  lanePoint(i, j, dir, -stop, ai.wps);
+  lanePoint(n, dir, -stop, ai.wps);
   if (e !== dir) {
     if (e === (dir + 2) % 4) {
-      // U-turn at the edge of the city: swing across the intersection
-      lanePoint(i, j, dir, 2, ai.wps);
-      ai.wps.push(s[i], s[j]);
+      // U-turn at a dead end or the edge of the city: swing across the intersection
+      lanePoint(n, dir, 2, ai.wps);
+      ai.wps.push(n.x, n.z);
     } else {
       // where the two lanes cross, pulled back towards the entry for a smooth arc
-      const cx = s[i] - DZ[dir] * L - DZ[e] * L;
-      const cz = s[j] + DX[dir] * L + DX[e] * L;
-      const ex = s[i] - DZ[dir] * L - DX[dir] * stop * 0.35;
-      const ez = s[j] + DX[dir] * L - DZ[dir] * stop * 0.35;
+      const cx = n.x - DZ[dir] * L - DZ[e] * L;
+      const cz = n.z + DX[dir] * L + DX[e] * L;
+      const ex = n.x - DZ[dir] * L - DX[dir] * stop * 0.35;
+      const ez = n.z + DX[dir] * L - DZ[dir] * stop * 0.35;
       ai.wps.push((cx * 2 + ex) / 3, (cz * 2 + ez) / 3);
     }
   }
-  lanePoint(i, j, e, stop, ai.wps);
-  ai.i = i + DX[e];
-  ai.j = j + DZ[e];
-  ai.dir = e;
+  lanePoint(n, e, stop, ai.wps);
+  const next = n.nb[e];
+  if (next) {
+    ai.node = next.id;
+    ai.dir = e;
+  }
 }
 
 /** Random lane position (and its AI) for a new traffic car. */
 export function trafficSpawn(rng: Rng): { x: number; z: number; yaw: number; ai: TrafficAI } {
-  const s = streets();
+  const g = laneGraph();
   for (let tries = 0; tries < 400; tries++) {
-    const i = rng.int(0, s.length - 1);
-    const j = rng.int(0, s.length - 1);
+    const n = g[rng.int(0, g.length - 1)];
     const dir = rng.int(0, 3);
-    if (!segmentOk(i, j, dir)) continue;
-    const along = rng.range(WORLD.STREET, WORLD.BLOCK - WORLD.STREET);
+    const to = n.nb[dir];
+    if (!to) continue;
+    const len = Math.hypot(to.x - n.x, to.z - n.z);
+    if (len < WORLD.STREET * 2 + 4) continue;
+    const along = rng.range(WORLD.STREET, len - WORLD.STREET);
     const p: number[] = [];
-    lanePoint(i, j, dir, along, p);
-    const ai: TrafficAI = { i: i + DX[dir], j: j + DZ[dir], dir, wps: [], cruise: TRAFFIC.CRUISE * rng.range(0.8, 1.15), stuckT: 0, blockT: 0, nudge: 0, nudgeT: 0, nudgeSide: 1 };
+    lanePoint(n, dir, along, p);
+    const ai: TrafficAI = { node: to.id, dir, wps: [], cruise: TRAFFIC.CRUISE * rng.range(0.8, 1.15), stuckT: 0, blockT: 0, nudge: 0, nudgeT: 0, nudgeSide: 1 };
     return { x: p[0], z: p[1], yaw: Math.atan2(-DX[dir], -DZ[dir]), ai };
   }
-  const ai: TrafficAI = { i: 1, j: 0, dir: 0, wps: [], cruise: TRAFFIC.CRUISE, stuckT: 0, blockT: 0, nudge: 0, nudgeT: 0, nudgeSide: 1 };
-  return { x: s[0] + 20, z: s[0] + TRAFFIC.LANE, yaw: -Math.PI / 2, ai };
+  const n = g.find((q) => q.nb[0]) ?? g[0];
+  const ai: TrafficAI = { node: n.nb[0]?.id ?? n.id, dir: 0, wps: [], cruise: TRAFFIC.CRUISE, stuckT: 0, blockT: 0, nudge: 0, nudgeT: 0, nudgeSide: 1 };
+  return { x: n.x + 20, z: n.z + TRAFFIC.LANE, yaw: -Math.PI / 2, ai };
 }
 
 const _in: DriveInput = { throttle: 0, steer: 0, handbrake: false, nitro: false };
