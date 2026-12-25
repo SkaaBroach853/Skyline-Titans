@@ -115,6 +115,40 @@ function foothills(x: number, z: number): number {
   return smoothstep(500, 690, m) * (48 + 34 * n);
 }
 
+/**
+ * Eroded ridged multifractal (0..~1): crests are rounded (soft |n|) and every
+ * octave is weighted by the one before it, so fine relief sits on the ridges
+ * while flanks and valleys stay smooth - massifs and arêtes instead of the
+ * needle peaks a plain ridged sum gives.
+ */
+function eroded(x: number, z: number, octaves: number): number {
+  let sum = 0;
+  let amp = 0.5;
+  let freq = 1;
+  let w = 1;
+  let norm = 0;
+  for (let i = 0; i < octaves; i++) {
+    const v = rn.noise(x * freq, z * freq);
+    let n = 1 - Math.sqrt(v * v + 0.015);
+    n = n * n * w;
+    w = clamp(n * 1.9, 0, 1);
+    sum += n * amp;
+    norm += amp;
+    freq *= 2.02;
+    amp *= 0.42;
+  }
+  return sum / (norm * 0.77);
+}
+
+/** Mountain relief: warped eroded ridges over a broad massif swell. */
+function mountains(x: number, z: number, f: number, ox: number, oz: number): number {
+  const wx = x + rn.fbm(x * 0.0011 + ox, z * 0.0011, 2) * 160;
+  const wz = z + rn.fbm(x * 0.0011, z * 0.0011 + oz, 2) * 160;
+  const e = eroded(wx * f + ox, wz * f + oz, 5);
+  const massif = 0.75 + 0.5 * (rn.fbm(x * 0.0007 + oz, z * 0.0007 + ox, 2) + 0.5);
+  return Math.pow(clamp(e, 0, 1.2), 1.55) * massif;
+}
+
 /** Region relief beyond the foothills. */
 function regional(x: number, z: number): number {
   let h = 0;
@@ -124,23 +158,24 @@ function regional(x: number, z: number): number {
   // North: Frostpeak range.
   const nk = smoothstep(640, 1050, wz);
   if (nk > 0) {
-    const r = rn.ridged(x * 0.0019 + 1.7, z * 0.0019 + 4.2, 5);
     const base = 40 + 120 * smoothstep(700, 1200, z);
-    const peaks = Math.pow(r, 2.2) * 600 * smoothstep(850, 1380, wz);
+    // A hanging valley carries the falls' feeder stream down from the range.
+    const valley = 0.25 + 0.75 * smoothstep(40, 260, streamDist(x, z));
+    const peaks = mountains(x, z, 0.0019, 1.7, 4.2) * 440 * valley * smoothstep(850, 1380, wz);
     h = Math.max(h, nk * (base + peaks + rn.fbm(x * 0.01, z * 0.01, 3) * 14));
   }
   // West: Pinewood hills rising into the Westwall mountains.
   const wk = smoothstep(600, 860, -wx);
   if (wk > 0) {
     const hills = 34 + 60 * (rn.fbm(x * 0.0032 + 9, z * 0.0032, 4) + 0.5);
-    const mtn = Math.pow(rn.ridged(x * 0.0024 + 3, z * 0.0024 + 7, 5), 2) * 380 * smoothstep(1120, 1460, -wx);
+    const mtn = mountains(x, z, 0.0024, 3, 7) * 330 * smoothstep(1120, 1460, -wx);
     h = Math.max(h, wk * (hills + mtn));
   }
   // South: the Downs, falling away toward Sunset Beach in the east.
   const sk = smoothstep(600, 860, -wz);
   if (sk > 0) {
     const downs = 26 + 70 * (rn.fbm(x * 0.0026 + 4, z * 0.0026 + 2, 4) + 0.5);
-    const far = Math.pow(rn.ridged(x * 0.0021 + 6, z * 0.0021 + 1, 5), 2) * 260 * smoothstep(1200, 1480, -wz);
+    const far = mountains(x, z, 0.0021, 6, 1) * 230 * smoothstep(1200, 1480, -wz);
     const toCoast = 1 - 0.78 * smoothstep(240, 760, x);
     h = Math.max(h, sk * (downs * toCoast + far));
   }

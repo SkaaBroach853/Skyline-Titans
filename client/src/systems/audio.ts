@@ -18,6 +18,8 @@ class AudioSystem {
   private musicIntensity = 0;
   private lastPlay = new Map<string, number>();
   private listener = { x: 0, y: 0, z: 0, yaw: 0 };
+  /** Extra start delay for the sound being built (sound travels ~343 m/s). */
+  private dly = 0;
 
   /** Must be called from a user gesture. */
   unlock() {
@@ -68,31 +70,41 @@ class AudioSystem {
   }
 
   /** Distance attenuation + stereo pan for a world position (null = UI / local). */
-  private spatial(pos?: { x: number; y: number; z: number } | null): { gain: number; pan: number } {
-    if (!pos) return { gain: 1, pan: 0 };
+  private spatial(pos?: { x: number; y: number; z: number } | null): { gain: number; pan: number; d: number } {
+    if (!pos) return { gain: 1, pan: 0, d: 0 };
     const dx = pos.x - this.listener.x;
     const dy = pos.y - this.listener.y;
     const dz = pos.z - this.listener.z;
     const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
     const gain = 1 / (1 + Math.max(0, d - 6) / 22);
-    if (gain < 0.03) return { gain: 0, pan: 0 };
+    if (gain < 0.03) return { gain: 0, pan: 0, d };
     // Right vector for yaw (0 looks -Z): (cos yaw, 0, -sin yaw)
     const rx = Math.cos(this.listener.yaw);
     const rz = -Math.sin(this.listener.yaw);
     const pan = d > 0.5 ? Math.max(-1, Math.min(1, ((dx * rx + dz * rz) / d) * 0.8)) : 0;
-    return { gain, pan };
+    return { gain, pan, d };
   }
 
-  private out(gain: number, pan: number): AudioNode {
+  /** Output chain for one sound; far-away sounds lose their highs (air absorbs them). */
+  private out(gain: number, pan: number, d = 0): AudioNode {
     const ctx = this.ctx!;
     const g = ctx.createGain();
     g.gain.value = gain;
+    let tail: AudioNode = g;
+    if (d > 30) {
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = Math.max(700, 20000 / (1 + d / 70));
+      lp.Q.value = 0.5;
+      g.connect(lp);
+      tail = lp;
+    }
     if (pan !== 0 && ctx.createStereoPanner) {
       const p = ctx.createStereoPanner();
       p.pan.value = pan;
-      g.connect(p);
+      tail.connect(p);
       p.connect(this.sfx);
-    } else g.connect(this.sfx);
+    } else tail.connect(this.sfx);
     return g;
   }
 
@@ -105,7 +117,7 @@ class AudioSystem {
 
   private tone(dest: AudioNode, type: Wave, f0: number, f1: number, dur: number, vol: number, delay = 0, attack = 0.005) {
     const ctx = this.ctx!;
-    const t = ctx.currentTime + delay;
+    const t = ctx.currentTime + delay + this.dly;
     const o = ctx.createOscillator();
     const g = ctx.createGain();
     o.type = type;
@@ -122,7 +134,7 @@ class AudioSystem {
 
   private noise(dest: AudioNode, dur: number, vol: number, type: BiquadFilterType, f0: number, f1: number, q = 1, delay = 0, attack = 0.004) {
     const ctx = this.ctx!;
-    const t = ctx.currentTime + delay;
+    const t = ctx.currentTime + delay + this.dly;
     const src = ctx.createBufferSource();
     src.buffer = this.noiseBuf;
     src.loop = true;
@@ -148,11 +160,19 @@ class AudioSystem {
     const sp = this.spatial(pos);
     if (sp.gain <= 0) return;
     if (!this.throttle(name + (pos ? `${Math.round(pos.x / 4)},${Math.round(pos.z / 4)}` : ""), 30)) return;
-    const o = this.out(sp.gain * vol, sp.pan);
+    const o = this.out(sp.gain * vol, sp.pan, sp.d);
+    // the flash comes first, the bang arrives later (capped so far fights still feel connected)
+    const travels = name === "explosion" || name === "bigboom" || name === "sonicboom" || name === "collapse";
+    this.dly = travels ? Math.min(0.9, sp.d / 343) : 0;
+    const rnd = Math.random;
     switch (name) {
       case "blast":
-        this.tone(o, "sawtooth", 900, 180, 0.16, 0.18);
-        this.noise(o, 0.12, 0.12, "bandpass", 3000, 800, 2);
+        // repulsor: a punch of air, a hard crack, an electric zap and the rush behind it
+        this.tone(o, "sine", 150, 46, 0.18, 0.55, 0, 0.003);
+        this.noise(o, 0.06, 0.38, "bandpass", 3800, 1300, 1.3, 0, 0.002);
+        this.tone(o, "sawtooth", 1100, 160, 0.14, 0.11);
+        this.tone(o, "square", 2200, 700, 0.08, 0.04, 0.005);
+        this.noise(o, 0.35, 0.13, "lowpass", 1600, 220, 0.7, 0.02, 0.01);
         break;
       case "missile":
         this.noise(o, 0.5, 0.18, "bandpass", 600, 2400, 1.5, 0, 0.05);
@@ -178,13 +198,20 @@ class AudioSystem {
         this.tone(o, "triangle", 1300, 500, 0.1, 0.06);
         break;
       case "explosion":
-        this.noise(o, 1.1, 0.7, "lowpass", 1800, 60, 0.8, 0, 0.01);
-        this.tone(o, "sine", 90, 28, 0.9, 0.6);
+        // crack -> roaring body -> sub thump -> falling debris crackle
+        this.noise(o, 0.07, 0.85, "highpass", 2600, 900, 0.7, 0, 0.002);
+        this.noise(o, 1.5, 0.8, "lowpass", 2400, 70, 0.9, 0.004, 0.006);
+        this.tone(o, "sine", 115, 30, 0.75, 0.95, 0, 0.003);
+        this.tone(o, "triangle", 62, 24, 1.1, 0.35, 0.02);
+        for (let i = 0; i < 6; i++) this.noise(o, 0.04 + rnd() * 0.07, 0.1 + rnd() * 0.12, "bandpass", 1400 + rnd() * 3200, 700, 2, 0.25 + rnd() * 1.1, 0.002);
         break;
       case "bigboom":
-        this.noise(o, 1.8, 0.9, "lowpass", 1200, 40, 0.8, 0, 0.01);
-        this.tone(o, "sine", 70, 20, 1.6, 0.9);
+        this.noise(o, 0.09, 1, "highpass", 2200, 700, 0.7, 0, 0.002);
+        this.noise(o, 2.4, 0.95, "lowpass", 1800, 35, 0.9, 0.005, 0.008);
+        this.tone(o, "sine", 85, 19, 1.9, 1, 0, 0.004);
+        this.noise(o, 3.2, 0.4, "lowpass", 220, 40, 1, 0.15, 0.25);
         this.noise(o, 0.6, 0.3, "highpass", 2000, 500, 0.5, 0.05);
+        for (let i = 0; i < 10; i++) this.noise(o, 0.04 + rnd() * 0.09, 0.1 + rnd() * 0.15, "bandpass", 1200 + rnd() * 3500, 600, 2, 0.35 + rnd() * 1.8, 0.002);
         break;
       case "ice":
         this.tone(o, "triangle", 2400, 1600, 0.3, 0.12);
@@ -329,6 +356,7 @@ class AudioSystem {
         this.tone(o, "square", 494, 494, 0.4, 0.1, 0, 0.02);
         break;
     }
+    this.dly = 0;
   }
 
   // -------------------------------------------------------------------------

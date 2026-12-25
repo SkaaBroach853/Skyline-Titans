@@ -97,11 +97,14 @@ const DistortionShader = {
         vec2 n = vec2(n2(q * 3.0 + vec2(0.0, -uTime * 7.0)), n2(q * 3.0 + vec2(5.2, -uTime * 9.0))) - 0.5;
         off += n * fall * h.w * h.z * 0.045;
       }
+      // several overlapping shocks must not tear the frame apart
+      float ol = length(off);
+      if (ol > 0.028) off *= 0.028 / ol;
       vec2 uv = clamp(vUv + off, vec2(0.001), vec2(0.999));
       vec4 c = texture2D(tDiffuse, uv);
       if (split > 1e-5) {
         // a little chromatic separation across the shock front
-        vec2 ca = off * 0.2;
+        vec2 ca = off * 0.06;
         c.r = texture2D(tDiffuse, clamp(uv + ca, vec2(0.001), vec2(0.999))).r;
         c.b = texture2D(tDiffuse, clamp(uv - ca, vec2(0.001), vec2(0.999))).b;
       }
@@ -168,7 +171,7 @@ export class Distortion {
         if (s.radius < 30) continue;
         // the shell has swept over the camera: a screen-filling ring passing outward
         const past = Math.min(1, (rw - dist * 0.9) / Math.max(1, s.radius * 0.5));
-        sv[n].set(0.5, 0.5, 0.15 + 0.7 * past, s.strength * fade * 0.8);
+        sv[n].set(0.5, 0.5, 0.15 + 0.7 * past, s.strength * fade * 0.45);
         sw[n] = 0.06;
       } else {
         _v.project(camera);

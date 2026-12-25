@@ -18,6 +18,8 @@ import { SpaceScenery } from "./space";
 import { Destruction } from "./damage";
 import { buildBridgeCables, buildGlows, buildLamps, buildTrees, collectRoofGlows, type GlowInstance } from "./props";
 import { Landmarks, buildRoads, buildWilds } from "./outer";
+import { StreetDetail } from "./street";
+import { RoofProps } from "./roofs";
 
 export type Quality = "low" | "medium" | "high";
 
@@ -94,6 +96,8 @@ export class Environment {
   private readonly destruction: Destruction;
   private readonly glows: THREE.InstancedMesh;
   private readonly landmarks: Landmarks;
+  private readonly street: StreetDetail;
+  private readonly roofs: RoofProps;
   private readonly glowBase: Float32Array;
   private readonly glowsByRoot = new Map<number, number[]>();
   private readonly quality: Quality;
@@ -183,6 +187,10 @@ export class Environment {
     for (const o of buildTrees(city, quality, this.atmo)) this.root.add(o);
     for (const o of buildLamps(city, quality, glows, this.atmo)) this.root.add(o);
     for (const o of buildBridgeCables(city, city.boxes, this.atmo)) this.root.add(o);
+    this.street = new StreetDetail(city, quality, this.atmo);
+    for (const o of this.street.objects) this.root.add(o);
+    this.roofs = new RoofProps(city, quality, this.atmo);
+    for (const o of this.roofs.objects) this.root.add(o);
     collectRoofGlows(city, glows);
     this.landmarks = new Landmarks(this.atmo, quality, glows);
     for (const o of this.landmarks.objects) this.root.add(o);
@@ -253,6 +261,7 @@ export class Environment {
     }
     if (this.shadowsOn) this.placeSun(focus, h);
     this.space.update(time);
+    this.street.update(camera.position);
     this.destruction.update(dt, time, camera.position);
     this.landmarks.update(dt, time, camera.position, this.fx);
     this.fx.flush();
@@ -327,6 +336,7 @@ export class Environment {
   // ------------------------------------------------------------------ internals
 
   private setGlows(root: number, visible: boolean, dy: number) {
+    this.roofs.setStructure(root, visible, dy);
     const list = this.glowsByRoot.get(root);
     if (!list) return;
     const arr = this.glows.instanceMatrix.array as Float32Array;

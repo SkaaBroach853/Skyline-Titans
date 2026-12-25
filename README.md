@@ -84,6 +84,14 @@ building, rooftop, the Apex Tower, the bridge and the island fort are solid.
   Silver Falls pouring into a river canyon, pine hills and Mirror Lake in the west, the Downs wind
   farm in the south, and Sunset Beach with the Beacon Point lighthouse on the east coast. Three
   highways lead out of the city.
+- **City detail.** Traffic signals that cycle red, amber and green, stop signs, street-name signs,
+  sidewalk trees, benches, hydrants and bus shelters. Asphalt has patches, cracks, manholes and
+  crosswalks. Building windows have depth, frames and sills, and rooftops have parapets,
+  air-conditioning units, water tanks and antenna masts. The signals are for looks only: traffic
+  doesn't stop at red.
+- **Explosions.** A white flash, a shockwave that bends the view, a fireball rolling into black
+  smoke, a dust ring, flying rock debris, embers and a smoke column that lingers. Wrecked cars keep
+  burning. Thrusters kick up dust or spray when hovering low.
 - **Destruction.** Buildings take damage from every attack that hits them. They scorch, crack and
   burn, and collapse into rubble when destroyed (the Apex Tower is indestructible). Collapsed
   buildings are rebuilt after 4 minutes, and damaged ones slowly repair when left alone. The

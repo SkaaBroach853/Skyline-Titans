@@ -352,7 +352,14 @@ void stRoof(vec3 wp, vec3 bmin, vec3 bmax, int st, float seed, float hv,
   vec3 base = vec3(0.13, 0.128, 0.122) * (0.82 + 0.36 * stNoise(wp.xz * 0.4 + seed));
   vec2 cell = floor((wp.xz - bmin.xz) / 6.0);
   base *= 0.86 + 0.24 * stHash12(cell + seed * 3.1);
-  if (hv > 0.62 && st <= 5) base = mix(base, vec3(0.42, 0.42, 0.40), 0.8); // light membrane
+  float rk = stHash12(vec2(seed, 3.7));
+  if (st <= 5) {
+    if (hv > 0.62) base = mix(base, vec3(0.32, 0.32, 0.31), 0.8); // light membrane
+    else if (rk < 0.2) base = vec3(0.07, 0.11, 0.04) * (0.75 + 0.5 * stNoise(wp.xz * 0.6 + seed)); // green roof
+    else if (rk < 0.5) base *= vec3(1.3, 1.15, 0.92); // tan gravel ballast
+    // Ponding stains and patched membrane.
+    base *= 0.86 + 0.24 * stNoise(wp.xz * 0.07 + seed * 1.7);
+  }
   // Solar panel field on some roofs (dark blue grid).
   if (hv < 0.18 && st <= 5 && e > 2.5) {
     vec2 g = fract((wp.xz - bmin.xz) / vec2(1.8, 1.1));
@@ -693,6 +700,50 @@ void stFacade(out vec3 albedo, out float rough, out float metal, out vec3 emis, 
   gAlb = mix(gAlb, glass, lod * 0.8);
   float gK = (1.0 - blinds * (1.0 - lod)) * (1.0 - lit * 0.75 * (1.0 - lod));
 
+  // Window depth: the recess shows its reveal (jamb, sill or lintel soffit)
+  // at grazing views, a thin frame rings the glass, wide punched windows get
+  // a mullion/transom and a stone sill. View-dependent, faded by the LOD.
+  if (lod < 0.99) {
+    bool punched = (st == 2 || st == 5);
+    float depth = curtain ? 0.06 : (punched ? 0.3 : 0.16);
+    vec3 stV = normalize(cameraPosition - wp);
+    float vn = max(dot(stV, n), 0.08);
+    float ru = clamp(depth * dot(stV, tang) / vn / cw, -0.45, 0.45);
+    float rv = clamp(depth * stV.y / vn / floorH, -0.45, 0.45);
+    float inU = stWin(fu, win.x, win.y, fwU);
+    float inV = stWin(fv, win.z, win.w, fwV);
+    float jamb = ru > 0.0 ? stWin(fu, win.x, win.x + ru, fwU) : stWin(fu, win.y + ru, win.y, fwU);
+    float sillR = rv > 0.0 ? stWin(fv, win.z, win.z + rv, fwV) : 0.0;
+    float soffit = rv < 0.0 ? stWin(fv, win.w + rv, win.w, fwV) : 0.0;
+    float rev = clamp(max(jamb * inV, max(sillR, soffit) * inU), 0.0, 1.0) * (1.0 - lod);
+    vec3 revC = wallC * (0.72 - 0.3 * soffit + 0.25 * sillR);
+    float fru = 0.055 / cw;
+    float frv = 0.055 / floorH;
+    float inner = stWin(fu, win.x + fru + max(ru, 0.0), win.y - fru + min(ru, 0.0), fwU)
+                * stWin(fv, win.z + frv + max(rv, 0.0), win.w - frv + min(rv, 0.0), fwV);
+    float frame = clamp(inU * inV - inner - rev, 0.0, 1.0) * (1.0 - lod);
+    vec3 frameC = (punched || st == 3) ? vec3(0.56, 0.54, 0.5) : vec3(0.05, 0.055, 0.06);
+    if (!curtain) {
+      float mu = (win.y - win.x) * cw > 1.3 ? stLine((fu - (win.x + win.y) * 0.5) * cw, 0.035) : 0.0;
+      float tr = punched ? stLine((fv - mix(win.z, win.w, 0.74)) * floorH, 0.03) : 0.0;
+      frame = max(frame, clamp(mu + tr, 0.0, 1.0) * inner * (1.0 - lod));
+    }
+    gAlb = mix(gAlb, revC, rev);
+    gAlb = mix(gAlb, frameC, frame);
+    float solidK = max(rev, frame);
+    gRough = mix(gRough, wallRough, solidK);
+    gMetal = mix(gMetal, curtain ? 0.6 : 0.0, solidK);
+    gEmis = gEmis * (1.0 - solidK) + litCol * litI * lit * rev * 0.2;
+    gK *= 1.0 - solidK;
+    if (punched) {
+      float sillOut = stWin(fv, win.z - 0.08 / floorH, win.z, fwV) * stWin(fu, win.x - 0.05, win.y + 0.05, fwU);
+      wallC = mix(wallC, vec3(0.62, 0.59, 0.54), sillOut * (1.0 - lod));
+      // Rain streaks below the sills.
+      float streak = stWin(fu, win.x + 0.1, win.y - 0.1, fwU) * (1.0 - smoothstep(0.0, 0.5, win.z - fv)) * step(fv, win.z);
+      wallC *= 1.0 - 0.12 * streak * stNoise(vec2(fu * 30.0, fi)) * (1.0 - lod);
+    }
+  }
+
   // Ground-floor storefronts.
   if (street && v < gfH) {
     float sv = v / gfH;
@@ -861,27 +912,53 @@ void stCity(vec3 wp, out vec3 albedo, out float rough) {
     float run = alongX ? wp.x : wp.z;    // coordinate along the street
     float across = alongX ? wp.z : wp.x;
     float cross = alongX ? dx : dz;      // distance from the crossing street centre
+    float lodA = smoothstep(0.03, 0.12, fwidth(wp.x));
+    // Repair patches (darker, newer asphalt) and fine cracks.
+    vec2 pg = vec2(wp.x / 6.5, wp.z / 3.2);
+    vec2 pi = floor(pg);
+    vec2 pf = fract(pg);
+    float rpatch = step(0.88, stHash12(pi + 17.0)) * stWin(pf.x, 0.1, 0.9, fwidth(pg.x)) * stWin(pf.y, 0.12, 0.88, fwidth(pg.y));
+    asph *= mix(1.0, 0.72 + 0.22 * stHash12(pi + 3.0), rpatch);
+    float crack = stLine(stNoise(wp.xz * 0.42) - 0.5, 0.007) * smoothstep(0.6, 0.8, stNoise(wp.xz * 0.045 + 7.0));
+    asph *= 1.0 - 0.3 * crack * (1.0 - lodA);
     if (alongX || alongZ) {
-      asph *= 1.0 - 0.12 * stLine(off - 1.7, 0.5) - 0.12 * stLine(off - 5.1, 0.5);
+      // One travel lane each way (centred ~3.4 m out, where traffic drives)
+      // and a parking lane by the curb: worn, oil-stained wheel tracks.
+      asph *= 1.0 - 0.13 * stLine(off - 2.55, 0.45) - 0.13 * stLine(off - 4.35, 0.45);
+      float oil = smoothstep(0.6, 0.85, stNoise(vec2(run * 0.22, off * 1.6))) * (1.0 - smoothstep(0.4, 1.1, abs(off - 3.45)));
+      asph *= 1.0 - 0.22 * oil;
+      // Manhole covers in the lane, storm drains along the curb.
+      vec2 mh = vec2(mod(run + 520.0, 40.0) - 21.0, off - 3.45);
+      float md = length(mh);
+      float cover = 1.0 - smoothstep(0.36, 0.4, md);
+      vec3 iron = vec3(0.075, 0.072, 0.07) * (0.8 + 0.35 * step(0.5, fract((mh.x + mh.y) * 5.0)) * (1.0 - lodA));
+      asph = mix(asph, iron, cover);
+      asph *= 1.0 - 0.45 * stLine(md - 0.4, 0.035);
+      float drain = stWin(off, 8.3, 8.95, fwidth(off)) * stWin(mod(run + 520.0, 40.0), 31.0, 31.9, fwidth(run));
+      asph = mix(asph, vec3(0.02) * (0.5 + 0.5 * step(0.5, fract(run * 9.0)) * (1.0 - lodA)), drain);
       float mk = 0.0;
-      vec3 mc = vec3(0.62, 0.62, 0.6);
+      vec3 mc = vec3(0.62, 0.62, 0.6) * (0.85 + 0.15 * stNoise(wp.xz * 2.3)); // worn paint
       float yel = stLine(off - 0.2, 0.08);
-      float dashF = run / 9.0;
-      float dash = mix(stWin(fract(dashF), 0.05, 0.45, fwidth(dashF)), 0.4, smoothstep(0.2, 0.5, fwidth(dashF)));
-      float lane = stLine(off - 3.4, 0.07) * dash;
       float edge = stLine(off - 6.3, 0.07);
       float zebraF = across / 1.1;
       float zebra = (cross > 9.6 && cross < 13.2 && off < 8.4)
         ? mix(stWin(fract(zebraF), 0.0, 0.5, fwidth(zebraF)), 0.5, smoothstep(0.2, 0.5, fwidth(zebraF))) : 0.0;
       float stopL = (off < 6.3) ? stLine(cross - 13.8, 0.2) : 0.0;
-      mk = clamp(lane + edge + zebra + stopL, 0.0, 1.0);
+      // Edge line breaks at the crossings; worn paint where wheels run over it.
+      edge *= step(14.2, cross);
+      mk = clamp(edge + zebra + stopL, 0.0, 1.0) * (0.75 + 0.25 * stNoise(wp.xz * 0.7 + 3.0));
       if (cross > 9.6 && cross < 14.2) yel = 0.0;
       albedo = mix(asph, mc, mk * 0.9);
       albedo = mix(albedo, vec3(0.55, 0.38, 0.05), clamp(yel, 0.0, 1.0) * 0.9);
       // Gutter shadow next to the curb.
       albedo *= 1.0 - 0.45 * (1.0 - smoothstep(8.4, 9.0, off));
     } else {
-      albedo = asph * 0.95; // intersection
+      // Intersection: a central manhole and tyre polish.
+      vec2 ic = vec2(mod(wp.x + 40.0, 80.0) - 40.0, mod(wp.z + 40.0, 80.0) - 40.0);
+      float md = length(ic - vec2(2.5, -2.5));
+      asph = mix(asph, vec3(0.07), 1.0 - smoothstep(0.36, 0.4, md));
+      asph *= 1.0 - 0.45 * stLine(md - 0.4, 0.035);
+      albedo = asph * (0.92 + 0.08 * smoothstep(2.0, 6.0, length(ic)));
     }
     rough = 0.9;
   } else if (dmin < 13.0) {
@@ -891,7 +968,9 @@ void stCity(vec3 wp, out vec3 albedo, out float rough) {
     float run = alongX ? wp.x : wp.z;
     float joint = stLine(fract(run / 1.6) - 0.5, 0.03);
     float off = dmin;
-    sw *= 1.0 - 0.3 * joint;
+    float joint2 = stLine(fract((off - 9.45) / 1.75) - 0.5, 0.025) * step(9.5, off);
+    sw *= 0.9 + 0.14 * stHash12(vec2(floor(run / 1.6), floor((off - 9.45) / 1.75)));
+    sw *= 1.0 - 0.3 * max(joint, joint2);
     float curb = 1.0 - smoothstep(9.3, 9.45, off);
     sw = mix(sw, vec3(0.42, 0.41, 0.39), curb);
     sw *= 1.0 - 0.5 * (1.0 - smoothstep(8.95, 9.1, off)); // curb face shadow
@@ -908,6 +987,20 @@ void stCity(vec3 wp, out vec3 albedo, out float rough) {
     // Soft contact darkening near the sidewalk edge (planters / building bases).
     albedo *= 0.85 + 0.15 * smoothstep(13.0, 15.0, dmin);
     rough = 0.8;
+    // Landscaped open lots: lawn beds framed by a concrete kerb.
+    vec2 blk = floor((wp.xz + 520.0) / 80.0);
+    if (dmin > 15.0 && stHash12(blk + 9.1) > 0.3) {
+      vec2 g = (wp.xz + 4.5) / 9.0;
+      vec2 gi = floor(g);
+      vec2 gf = fract(g);
+      float cell = step(0.5, stHash12(gi + blk * 3.1));
+      float outer = stWin(gf.x, 0.08, 0.92, fwidth(g.x)) * stWin(gf.y, 0.08, 0.92, fwidth(g.y));
+      float inner = stWin(gf.x, 0.1, 0.9, fwidth(g.x)) * stWin(gf.y, 0.1, 0.9, fwidth(g.y));
+      vec3 grass = vec3(0.075, 0.13, 0.035) * (0.75 + 0.45 * stNoise(wp.xz * 0.8)) * (0.85 + 0.25 * stNoise(wp.xz * 0.11));
+      albedo = mix(albedo, vec3(0.38, 0.37, 0.35), cell * (outer - inner));
+      albedo = mix(albedo, grass, cell * inner * smoothstep(15.0, 17.0, dmin));
+      rough = mix(rough, 0.95, cell * inner);
+    }
   }
 }
 

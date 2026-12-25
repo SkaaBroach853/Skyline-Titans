@@ -457,6 +457,7 @@ function fxMaterial(): THREE.ShaderMaterial {
       varying float vLife;
       varying float vKind;
       varying float vI;
+      varying float vSeed;
       void main() {
         float seed = iData.x;
         float kind = iData.y;
@@ -466,10 +467,13 @@ function fxMaterial(): THREE.ShaderMaterial {
         vec3 drift = vec3(sin(seed * 40.0 + uTime * 0.7), 0.0, cos(seed * 23.0 + uTime * 0.5)) * (kind < 0.5 ? 0.12 : 1.4 * life);
         float size = iData.z * (kind < 0.5 ? (1.0 - 0.55 * life) : (0.55 + 2.2 * life));
         vec4 mv = viewMatrix * vec4(iPos + drift + vec3(0.0, rise, 0.0), 1.0);
-        float ang = seed * 6.28 + uTime * (kind < 0.5 ? 2.0 : 0.4);
-        vec2 p = position.xy;
+        // flames stay upright (a little sway); smoke turns slowly
+        float ang = kind < 0.5 ? sin(uTime * 1.3 + seed * 20.0) * 0.08 : seed * 6.28 + uTime * 0.4;
+        vec2 p = position.xy * (kind < 0.5 ? vec2(1.0, 1.6) : vec2(1.0));
+        if (kind < 0.5) p.y += 0.3;
         p = vec2(p.x * cos(ang) - p.y * sin(ang), p.x * sin(ang) + p.y * cos(ang));
         mv.xy += p * size;
+        vSeed = seed;
         gl_Position = projectionMatrix * mv;
         vUv = uv;
         vLife = life;
@@ -477,24 +481,43 @@ function fxMaterial(): THREE.ShaderMaterial {
         vI = iData.w;
       }`,
     fragmentShader: /* glsl */ `
+      uniform float uTime;
       varying vec2 vUv;
       varying float vLife;
       varying float vKind;
       varying float vI;
+      varying float vSeed;
+      float h2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+      float n2(vec2 p) {
+        vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(h2(i), h2(i + vec2(1.0, 0.0)), f.x), mix(h2(i + vec2(0.0, 1.0)), h2(i + vec2(1.0, 1.0)), f.x), f.y);
+      }
+      float fbm(vec2 p) { return n2(p) * 0.5 + n2(p * 2.07 + 7.3) * 0.3 + n2(p * 4.3 + 3.1) * 0.2; }
       void main() {
         vec2 c = vUv - 0.5;
-        float d = length(c) * 2.0;
-        float lobes = 0.82 + 0.18 * sin(atan(c.y, c.x) * 5.0 + vLife * 6.0);
-        float soft = smoothstep(lobes, 0.0, d);
-        if (soft <= 0.001) discard;
+        float seed = vSeed * 31.7 + vKind * 5.1;
         if (vKind < 0.5) {
-          vec3 col = mix(vec3(1.0, 0.86, 0.45) * 2.6, vec3(1.0, 0.28, 0.04) * 1.4, smoothstep(0.0, 0.7, vLife));
-          float a = soft * soft * (1.0 - vLife) * vI;
+          // flame tongues: noise scrolling upward, licking narrower toward the top
+          float n = fbm(vec2(c.x * 3.2 + seed, c.y * 2.4 - uTime * 2.6 - vLife * 1.5));
+          float w = 0.55 - (c.y + 0.5) * 0.32;
+          float shape = 1.0 - length(vec2(c.x / max(w, 0.05), (c.y + 0.1) * 1.3));
+          float fl = clamp(shape * 1.6 + (n - 0.5) * 1.4, 0.0, 1.0);
+          if (fl <= 0.002) discard;
+          float T = fl * (1.0 - vLife * 0.6);
+          vec3 col = vec3(smoothstep(0.0, 0.35, T), smoothstep(0.2, 0.75, T) * 0.7, smoothstep(0.65, 1.0, T) * 0.45) * (0.4 + T * 2.2);
+          float a = fl * (1.0 - vLife) * vI;
           gl_FragColor = vec4(col * a, 0.0);
         } else {
-          float g = vKind < 1.5 ? 0.05 : 0.22;
-          float a = soft * 0.6 * (1.0 - vLife) * smoothstep(0.0, 0.12, vLife) * vI;
-          gl_FragColor = vec4(vec3(g) * a, a);
+          float d = length(c) * 2.0;
+          vec2 q = c * 2.2 + seed;
+          float n = fbm(q + vec2(uTime * 0.12, -uTime * 0.2));
+          float dens = clamp((1.0 - d) * 1.7 - 0.25 + (n - 0.5) * 1.5, 0.0, 1.0);
+          if (dens <= 0.002) discard;
+          float nl = fbm(q + vec2(uTime * 0.12, -uTime * 0.2) + vec2(0.0, 0.15));
+          float lit = clamp(0.65 + (n - nl) * 2.4 + c.y * 0.6, 0.2, 1.3);
+          float g = vKind < 1.5 ? 0.06 : 0.22;
+          float a = dens * 0.9 * (1.0 - vLife) * smoothstep(0.0, 0.12, vLife) * vI;
+          gl_FragColor = vec4(vec3(g) * lit * a, a);
         }
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -614,7 +637,7 @@ export class VehicleFleet {
 
     // fire / smoke pool
     this.fxCars = quality === "low" ? 6 : quality === "high" ? 20 : 12;
-    const per = 7;
+    const per = 9;
     const fg = new THREE.InstancedBufferGeometry();
     const quad = new THREE.PlaneGeometry(1, 1);
     fg.index = quad.index;
@@ -810,10 +833,12 @@ export class VehicleFleet {
       const ex = x + fx * 1.45;
       const ez = z + fz * 1.45;
       if (wreck) {
-        put(ex, y + 0.75 * up + 0.2, ez, seed, 0, 1.0, 1);
-        put(ex + 0.3, y + 0.7 * up + 0.2, ez - 0.2, (seed + 0.37) % 1, 0, 0.85, 1);
-        put(x, y + 1.0 * up + 0.15, z, (seed + 0.71) % 1, 0, 1.05, 0.9);
-        for (let k = 0; k < 4; k++) put(x + fx * (1.4 - k * 0.6), y + 1.1 * up, z + fz * (1.4 - k * 0.6), (seed + k * 0.25) % 1, 1, 1.3, 1);
+        // engine bay and cabin ablaze, a thick black column above
+        put(ex, y + 0.75 * up + 0.2, ez, seed, 0, 1.1, 1);
+        put(ex + 0.35, y + 0.7 * up + 0.2, ez - 0.25, (seed + 0.37) % 1, 0, 0.9, 1);
+        put(x, y + 1.0 * up + 0.15, z, (seed + 0.71) % 1, 0, 1.15, 0.95);
+        put(x - fx * 0.9, y + 0.9 * up + 0.1, z - fz * 0.9, (seed + 0.53) % 1, 0, 0.8, 0.85);
+        for (let k = 0; k < 5; k++) put(x + fx * (1.4 - k * 0.55), y + 1.2 * up, z + fz * (1.4 - k * 0.55), (seed + k * 0.2) % 1, 1, 1.8, 1);
       } else {
         const dmg = (this.damage[i] - 0.7) / 0.3;
         for (let k = 0; k < 3; k++) put(ex, y + 0.9, ez, (seed + k * 0.33) % 1, 2, 0.9, 0.5 + 0.5 * dmg);

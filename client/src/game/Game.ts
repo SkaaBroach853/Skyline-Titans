@@ -753,7 +753,7 @@ export class Game {
     let target = this.facing;
     if (this.car) target = this.car.yaw;
     else if (b.mode === "climb") target = Math.atan2(b.wnx, b.wnz);
-    else if (aiming || b.mode === "fly") target = this.camYaw;
+    else if (aiming || b.mode === "fly" || (b.mode === "ground" && hs > 1.2 && hs < Math.min(this.cfg.run * 1.15, 16))) target = this.camYaw;
     else if (hs > 1.2) target = Math.atan2(-b.vx, -b.vz);
     this.facing = this.car ? target : dampAngle(this.facing, target, 1 - Math.exp(-14 * dt));
 
@@ -796,6 +796,7 @@ export class Game {
 
     // Supersonic flight: pressure rings and a boom when crossing the barrier.
     if (!this.car && this.alive) this.sonic(b.x, b.y + this.cfg.height * 0.5, b.z, b.vx, b.vy, b.vz, b.mode === "fly", dt, true);
+    if (!this.car && this.alive && b.mode === "fly") { const ww = isWater(b.x, b.z); this.effects.thrustWash(b.x, ww ? WORLD.WATER_Y : this.world.ground(b.x, b.z), b.z, b.y, dt, ww); }
     audio.setThrust(!this.car && b.mode === "fly" ? Math.max(0.15, Math.min(1, (sp3 - 20) / 90)) * (boosting ? 1 : 0.6) : 0);
     // Water entry
     const wet = !this.car && isWater(b.x, b.z) && b.y < WORLD.WATER_Y + 0.4;
@@ -1242,7 +1243,7 @@ export class Game {
       const driving = s.vehicle >= 0 || mode === "drive";
       const aiming = now - r.castAt < 900 || (s.flags & FLAG.CHANNEL) !== 0;
       let target = r.facing;
-      if (aiming || mode === "fly") target = yaw;
+      if (aiming || mode === "fly" || (mode === "ground" && r.speed > 1.2 && r.speed < Math.min(HEROES[hid].run * 1.15, 16))) target = yaw;
       else if (r.speed > 1.2) target = Math.atan2(-r.vel.x, -r.vel.z);
       const before = r.facing;
       r.facing = dampAngle(r.facing, target, 1 - Math.exp(-12 * dt));
@@ -1702,7 +1703,6 @@ export class Game {
           if (e.what === "enter" || e.what === "exit") {
             if (e.id !== this.myId) audio.play("door", pos, 0.6);
           } else if (e.what === "explode") {
-            this.effects.dust(e.x, e.y, e.z, 6, 4, 0x2a2622);
             this.effects.debrisBurst(e.x, e.y + 0.5, e.z, 0, 1, 0, 26, 14, 0x55585e);
             this.env?.addScorch?.(e.x, this.world.ground(e.x, e.z) + 0.05, e.z, 0, 1, 0, 4);
             const d = Math.hypot(e.x - this.body.x, e.z - this.body.z);

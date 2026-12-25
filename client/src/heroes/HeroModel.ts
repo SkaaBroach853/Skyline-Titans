@@ -312,7 +312,17 @@ export class HeroModel {
   private castSide: 1 | -1 = 1;
   private nextSide: 1 | -1 = 1;
   private castEnv = 0;
+  private castBig = false;
+  /** a rapid re-fire that hands over from the other arm (no envelope restart) */
+  private castCont = false;
   private lastVis = 1;
+  // ground locomotion
+  /** smoothed travel direction relative to the torso (0 = forward, +pi/2 = right) */
+  private locA = 0;
+  /** lower-body yaw toward the travel direction (+ = right); the torso counter-rotates to keep aiming */
+  private hipY = 0;
+  private turnPh = 0;
+  private turnW = 0;
 
   private stunFx: THREE.Object3D | null = null;
   private shieldFx: THREE.Mesh | null = null;
@@ -472,13 +482,13 @@ export class HeroModel {
     this.chW = damp(this.chW, s.alive && f & FLAG.CHANNEL ? 1 : 0, 9, dt);
     if (this.chW > 0.01) {
       const chG: Gesture = this.gadgets && this.lastSlot === "power" ? "lasers" : this.gadgets && this.lastSlot === "ultimate" ? "beam" : "palm2";
-      this.gesture(chG, 0.5, 1, s.pitch, this.chW);
+      this.gesture(chG, 1, 1, s.pitch, this.chW);
     }
     this.castEnv = 0;
     if (this.castT < this.castDur) {
       this.castT += adt;
       const u = Math.min(1, this.castT / this.castDur);
-      const env = u < 0.15 ? s01(u / 0.15) : u > 0.7 ? 1 - s01((u - 0.7) / 0.3) : 1;
+      const env = u < 0.15 && !this.castCont ? s01(u / 0.15) : u > 0.7 ? 1 - s01((u - 0.7) / 0.3) : 1;
       this.castEnv = env;
       if (s.alive) this.gesture(this.castG, u, this.castSide, s.pitch, env);
     }
@@ -541,16 +551,20 @@ export class HeroModel {
 
   triggerCast(slot: Slot): void {
     const g = gestureFor(this.heroId, slot);
-    this.castG = g;
     this.lastSlot = slot;
     const big = slot === "ultimate" || g === "slam" || g === "burst" || g === "roar" || g === "heal";
-    this.castDur = g === "lasers" ? this.powDur : g === "missiles" ? 0.9 : big ? 0.62 : g === "punch" ? 0.3 : 0.36;
+    const palm = g === "palm" || g === "palm2";
+    // rapid re-fire of a hand blast: hand over between the arms without dropping the pose
+    this.castCont = palm && !big && this.castG === g && this.castT < this.castDur && this.castEnv > 0.6;
+    this.castBig = palm && big;
+    this.castDur = g === "lasers" ? this.powDur : g === "missiles" ? 0.9 : big ? (palm ? 0.8 : 0.62) : g === "punch" ? 0.3 : palm ? 0.42 : 0.36;
     if (g === "punch" || g === "palm" || g === "throw" || g === "slash") {
       this.castSide = this.nextSide;
       this.nextSide = this.nextSide > 0 ? -1 : 1;
     } else {
       this.castSide = 1;
     }
+    this.castG = g;
     this.castT = 0;
     if (this.gadgets) {
       if (slot === "secondary") this.podT = 0;
@@ -690,7 +704,9 @@ export class HeroModel {
           gain = 0.55 * this.runW;
           legG = 0.12;
           headG = 0.7;
-          bankT = clamp(Math.atan2(lat, 9.8) * 0.75, -0.32, 0.32) * this.runW;
+          // lean into curves only (centripetal = forward speed x turn rate); strafe starts and
+          // stops are a weight shift in the torso (pose), not a whole-body tilt
+          bankT = clamp(Math.atan2(this.mFwd * this.mTurn, 9.8) * 0.6, -0.26, 0.26) * this.runW * smooth(this.mFwd, 2, 7);
           break;
         case "swing":
           gain = 0.7;
@@ -930,7 +946,7 @@ export class HeroModel {
     } else {
       switch (s.mode) {
         case "ground":
-          runTarget = this.poseGround(sp) ? 1 : 0;
+          runTarget = this.poseGround(sp, adt) ? 1 : 0;
           grounded = true;
           break;
         case "air": {
@@ -955,10 +971,25 @@ export class HeroModel {
     }
     this.runW = damp(this.runW, runTarget, 10, adt);
     if (this.runW > 0.002) this.runCycle(sp, adt);
+    this.turnShuffle(s, sp, adt);
 
     if (s.alive) {
-      // runners lean into acceleration
-      if (s.mode === "ground") T[SPN * 3] -= 0.1 * clamp(this.mAcc / 14, -1, 1) * this.runW;
+      // weight transfer: lean into acceleration (starting), sit back and bend the knees braking
+      if (s.mode === "ground" && !s.charging) {
+        const ga = clamp(this.mAcc / 14, -1, 1);
+        const gl = clamp(this.mLat / 14, -1, 1);
+        T[SPN * 3] -= 0.1 * ga * this.runW;
+        T[SPN * 3 + 2] -= 0.1 * gl * smooth(sp, 0.5, 4);
+        // braking along the travel direction
+        const ca = Math.cos(this.locA);
+        const sa = Math.sin(this.locA);
+        const brake = clamp(-(this.mAcc * ca + this.mLat * sa) / 30, 0, 1) * smooth(sp, 0.6, 3);
+        T[KNR * 3] -= 0.32 * brake;
+        T[KNL * 3] -= 0.32 * brake;
+        T[THR * 3] += 0.16 * brake;
+        T[THL * 3] += 0.16 * brake;
+        T[SPN * 3] += 0.08 * brake;
+      }
       // hunched brute posture
       if (st.hunch > 0 && s.mode !== "fly") {
         const h = st.hunch;
@@ -1020,20 +1051,38 @@ export class HeroModel {
     return grounded;
   }
 
-  private poseGround(sp: number): boolean {
+  private poseGround(sp: number, adt: number): boolean {
     const st = this.style;
     const r = smooth(sp, 0.3, 7);
     const br = Math.sin(this.at * 1.9);
     const fast = clamp((sp - 12) / 20, 0, 1);
-    this.S(SPN, -(0.07 + 0.2 * fast) * r);
-    this.S(CHS, 0.025 * br * (1 - r) - 0.03 * r);
-    this.arms(0, st.armsOut + 0.02 * br * (1 - r) - 0.06 * r, 0.16 + 0.95 * r);
-    this.legs(0, -0.04 * (1 - r), 0.055 * (1 - r));
+    // travel direction relative to the torso (held while nearly still)
+    if (Math.hypot(this.mFwd, this.mSide) > 0.6) {
+      const ta = Math.atan2(this.mSide, this.mFwd);
+      this.locA = wrapA(this.locA + wrapA(ta - this.locA) * (1 - Math.exp(-10 * adt)));
+    }
+    const a = this.locA;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    const runK = smooth(sp, 4, 10);
+    const bk = smooth(-ca, 0.15, 0.8) * r; // backpedal
+    const sw = Math.abs(sa) * r; // side-stepping
+    // the hips turn toward a diagonal (forward or backward) and, at a run, partly into a
+    // pure strafe; spine and chest counter-rotate so the shoulders keep facing the aim
+    this.hipY = r * (0.42 * Math.sin(2 * a) + (0.16 + 0.3 * runK) * sa * smooth(ca, -0.35, 0.15));
+    const hy = this.hipY;
+    this.S(PEL, 0, -hy, 0);
+    // backpedal: upright, weight a touch back; strafe: slight crouch for balance
+    this.S(SPN, -(0.07 + 0.2 * fast) * r * (1 - 1.3 * bk) - 0.04 * sw, hy * 0.55, 0);
+    this.S(CHS, 0.025 * br * (1 - r) - 0.03 * r, hy * 0.45, 0);
+    // arms: forward-swinging run, wider and lower for balance when side-stepping, held up backing off
+    this.arms(0.12 * bk, st.armsOut + 0.02 * br * (1 - r) - 0.06 * r + 0.12 * sw, 0.16 + 0.95 * r * (1 - 0.3 * sw) + 0.25 * bk);
+    this.legs(0, -0.04 * (1 - r) - 0.1 * sw * (1 - runK) - 0.06 * bk, 0.055 * (1 - r) + 0.1 * sw * (1 - 0.6 * runK));
     if (this.heroId === "blur" && sp > 18) {
-      const h = clamp((sp - 18) / 14, 0, 1);
+      const h = clamp((sp - 18) / 14, 0, 1) * (1 - bk) * (1 - sw);
       this.tgt[SPN * 3] -= 0.5 * h;
-      this.tgt[SHR * 3] = -1.15 * h;
-      this.tgt[SHL * 3] = -1.15 * h;
+      this.tgt[SHR * 3] = lerp(this.tgt[SHR * 3], -1.15, h);
+      this.tgt[SHL * 3] = lerp(this.tgt[SHL * 3], -1.15, h);
       this.tgt[ELR * 3] = lerp(this.tgt[ELR * 3], 0.25, h);
       this.tgt[ELL * 3] = lerp(this.tgt[ELL * 3], 0.25, h);
       this.armSwing = 1 - h;
@@ -1041,31 +1090,91 @@ export class HeroModel {
     return sp > 0.25;
   }
 
+  /**
+   * Directional run / walk cycle. The legs swing along the travel direction in the
+   * hip frame: forward, backward (shorter, quicker steps) or sideways (side-steps
+   * with the swing leg crossing in front at a run), blended for diagonals.
+   */
   private runCycle(sp: number, adt: number): void {
     const heavy = this.style.heavy;
-    const stride = this.height * (1.0 + 0.1 * Math.min(sp, 14));
-    const freq = Math.min(sp / stride, heavy ? 2.1 : 4.6);
-    this.phase += adt * freq * Math.PI * 2;
     const r = smooth(sp, 0.3, 7);
+    const runK = smooth(sp, 4, 10);
     const w = this.runW;
+    // swing direction relative to the hips (+lat = toward the right)
+    const rel = this.locA - this.hipY;
+    const lat = Math.sin(rel);
+    const la = Math.abs(lat);
+    // sideways steps still carry a forward component: the swing leg passes in front
+    const sag = Math.cos(rel) + 0.32 * la;
+    const back = clamp(-Math.cos(rel), 0, 1);
+    const strideK = 1 - 0.3 * la * (1 - 0.35 * runK) - 0.28 * back;
+    const stride = this.height * (1.0 + 0.1 * Math.min(sp, 14)) * strideK;
+    const freq = Math.min(sp / stride, heavy ? 2.1 : 4.6 + 0.5 * la);
+    this.phase += adt * freq * Math.PI * 2;
     const p = this.phase;
     const s1 = Math.sin(p);
+    const c1 = Math.cos(p);
     const C = this.cyc;
-    const legA = (0.32 + 0.58 * r) * (heavy ? 0.85 : 1) * w;
-    const armA = (0.28 + 0.5 * r) * this.armSwing * w;
-    C[THR * 3] = legA * s1;
-    C[THL * 3] = -legA * s1;
-    const kb = (0.1 + 1.25 * r) * w;
+    const legA = (0.32 + 0.58 * r) * (heavy ? 0.85 : 1) * w * (1 - 0.28 * back);
+    C[THR * 3] = legA * sag * s1;
+    C[THL * 3] = -legA * sag * s1;
+    // lateral swing (+z = toward the right for either leg); feet roll back flat
+    const latA = (0.2 + 0.14 * runK) * (heavy ? 0.8 : 1) * w * lat;
+    C[THR * 3 + 2] = latA * s1;
+    C[THL * 3 + 2] = -latA * s1;
+    C[FTR * 3 + 2] = -0.9 * latA * s1;
+    C[FTL * 3 + 2] = 0.9 * latA * s1;
+    const kb = (0.1 + 1.25 * r) * w * (1 - 0.5 * back - 0.15 * la);
     C[KNR * 3] = -kb * Math.max(0, Math.cos(p + 0.35)) - 0.05 * r * w;
     C[KNL * 3] = -kb * Math.max(0, Math.cos(p + Math.PI + 0.35)) - 0.05 * r * w;
+    // arms counter-swing (in the torso's frame); smaller when side-stepping or backing off
+    const armA = (0.28 + 0.5 * r) * this.armSwing * w * (1 - 0.45 * la) * (1 - 0.35 * back);
     C[SHR * 3] = -armA * s1;
     C[SHL * 3] = armA * s1;
+    // side-steps: the arms rise and fall a little against the stepping leg for balance
+    C[SHR * 3 + 2] = 0.07 * la * w * Math.max(0, -s1);
+    C[SHL * 3 + 2] = -0.07 * la * w * Math.max(0, s1);
     C[ELR * 3] = 0.22 * r * w * Math.max(0, -s1);
     C[ELL * 3] = 0.22 * r * w * Math.max(0, s1);
-    C[CHS * 3 + 1] = 0.13 * r * w * s1;
-    C[PEL * 3 + 1] = -0.09 * r * w * s1;
-    C[PEL * 3 + 2] = 0.025 * w * s1 * (heavy ? 2.2 : 1);
-    this.cycY = 0.022 * r * w * Math.cos(2 * p) * (heavy ? 1.8 : 1);
+    const sg = clamp(sag, -1, 1);
+    // pelvis turns with the swinging leg (right leg forward = right hip forward), shoulders counter-rotate
+    C[CHS * 3 + 1] = -0.13 * r * w * s1 * sg;
+    C[PEL * 3 + 1] = 0.09 * r * w * s1 * sg;
+    C[PEL * 3 + 2] = (0.025 + 0.03 * la) * w * s1 * (heavy ? 2.2 : 1);
+    // weight shifts over the stance leg (more when side-stepping)
+    this.addP.x -= (0.012 + 0.03 * la * (1 - 0.5 * runK)) * w * c1 * (heavy ? 1.6 : 1);
+    this.cycY = 0.022 * r * w * Math.cos(2 * p) * (heavy ? 1.8 : 1) * (1 - 0.35 * back);
+  }
+
+  /** Turning on the spot: the hips lag the shoulders and the feet step around. */
+  private turnShuffle(s: HeroAnimState, sp: number, adt: number): void {
+    const still = 1 - smooth(sp, 0.4, 2.5);
+    const on = s.alive && s.mode === "ground" && !s.charging ? smooth(Math.abs(this.mTurn), 0.35, 2.2) * still : 0;
+    this.turnW = damp(this.turnW, on, on > this.turnW ? 14 : 5, adt);
+    const w = this.turnW;
+    if (w < 0.01) return;
+    const tn = clamp(this.mTurn / 3, -1, 1);
+    this.turnPh += adt * (2.6 + 0.9 * Math.min(4, Math.abs(this.mTurn))) * Math.PI * 2;
+    const p = this.turnPh;
+    const lR = Math.max(0, Math.sin(p));
+    const lL = Math.max(0, -Math.sin(p));
+    const T = this.tgt;
+    const C = this.cyc;
+    // hips lag behind the turn, shoulders and head lead (tn > 0 = turning right)
+    T[PEL * 3 + 1] += 0.3 * tn * w;
+    T[SPN * 3 + 1] -= 0.17 * tn * w;
+    T[CHS * 3 + 1] -= 0.13 * tn * w;
+    // alternating little steps: lift, swing toward the turn, plant
+    C[THR * 3] += 0.32 * lR * w;
+    C[KNR * 3] -= 0.62 * lR * w;
+    C[THL * 3] += 0.32 * lL * w;
+    C[KNL * 3] -= 0.62 * lL * w;
+    C[THR * 3 + 1] -= 0.35 * tn * lR * w;
+    C[THL * 3 + 1] -= 0.35 * tn * lL * w;
+    C[THR * 3 + 2] += 0.06 * Math.abs(tn) * lR * w;
+    C[THL * 3 + 2] -= 0.06 * Math.abs(tn) * lL * w;
+    this.addP.x += 0.025 * (lL - lR) * w;
+    this.cycY += 0.012 * (lR + lL) * w;
   }
 
   private poseAir(vy: number): void {
@@ -1447,13 +1556,53 @@ export class HeroModel {
         add(CHS, 0, side * lerp(-0.35, 0.4, wk));
         break;
       case "palm":
-        arm(side, aim, -0.08, 0.06, 0, -0.9);
-        add(CHS, 0, side * 0.3);
+      case "palm2": {
+        // Hand blast: the arm snaps up onto the crosshair, palm out, fires, and the recoil
+        // kicks back through wrist, elbow, shoulder and spine before settling on the aim.
+        // Charged (ultimate) blasts first gather the energy at the hip.
+        const two = g === "palm2";
+        const big = this.castBig;
+        const dur = this.castDur;
+        const ts = u * dur; // s since the trigger
+        const tRel = big ? 0.36 : 0.045; // release
+        const aimK = big ? s01((ts - tRel + 0.07) / 0.07) : s01(ts / tRel);
+        const tf = ts - tRel;
+        const rk = tf > 0 ? Math.exp(-tf * 11) * Math.sin(Math.min(tf * 40, Math.PI * 1.5)) * (big ? 1.5 : 1) : 0;
+        const kick = Math.max(0, rk);
+        const other = (side > 0 ? -1 : 1) as 1 | -1;
+        if (big) {
+          // gather: hands cupped together at the firing-side hip, body coiled away
+          const gk = s01(ts / 0.14) * (1 - aimK);
+          const ax = lerp(0.25, aim + 0.22 * rk, aimK);
+          arm(side, lerp(ax, 0.25, gk), lerp(-0.12, 0.28, gk), lerp(0.05 + 0.6 * kick, 1.75, gk), 0, lerp(-0.95 - 0.35 * rk, -0.5, gk));
+          arm(other, lerp(two ? aim + 0.22 * rk : 0.55, 0.75, gk), lerp(two ? -0.16 : 0.12, -0.55, gk), lerp(two ? 0.08 + 0.6 * kick : 1.4, 1.65, gk), 0, lerp(two ? -0.95 : 0, -0.5, gk));
+          add(CHS, 0, -side * 0.45 * gk + side * 0.25 * aimK * (two ? 0 : 1));
+          add(SPN, 0.06 * gk + 0.16 * rk, -side * 0.15 * gk);
+          add(HED, 0.04 * rk);
+          this.addP.y -= 0.06 * gk * w;
+        } else {
+          // wind-up from a cocked hand (elbow bent, palm by the shoulder) to full extension
+          const ax = lerp(1.05, aim, aimK) + 0.16 * rk;
+          const el = lerp(1.35, 0.05, aimK) + 0.45 * kick;
+          const hd = lerp(-0.45, -0.95, aimK) - 0.4 * rk;
+          arm(side, ax, -0.12, el, 0, hd);
+          if (two) {
+            arm(other, ax, -0.12, el, 0, hd);
+            add(SPN, -0.04 + 0.13 * rk);
+          } else if (this.castCont) {
+            // the previous hand drops back to a guard as this one comes up
+            arm(other, lerp(aim, 0.6, aimK), lerp(-0.12, 0.14, aimK), lerp(0.05, 1.4, aimK), 0, lerp(-0.95, -0.2, aimK));
+          } else {
+            arm(other, 0.6, 0.14, 1.4, 0, -0.2);
+          }
+          if (!two) add(CHS, 0, side * (0.3 * aimK - 0.17 * rk));
+          add(SPN, 0.07 * rk);
+          add(HED, 0.04 * rk);
+          // shoulder girdle punches forward with the release, then recoils
+          add(side > 0 ? SHR : SHL, 0, 0, -side * 0.06 * rk);
+        }
         break;
-      case "palm2":
-        both(aim, -0.14, 0.1, 0, -0.9);
-        add(SPN, -0.05);
-        break;
+      }
       case "lasers": {
         // both arms locked forward along the aim, wrists straight, a slow sweep
         const sweep = 0.12 * Math.sin(u * Math.PI * 2);
